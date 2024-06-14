@@ -265,7 +265,7 @@ static void phytium_chan_start_xfer(struct phytium_ddma_chan *chan)
 		chan->desc = to_ddma_desc(vdesc);
 		chan->next_sg = 0;
 		chan->current_sg = NULL;
-		dev_dbg(chan_to_dev(chan), "xfer start\n");
+		dev_dbg(chan_to_dev(chan), "channel %d xfer start\n", chan->id);
 	}
 
 	if (chan->next_sg == chan->desc->num_sgs)
@@ -322,7 +322,8 @@ static void phytium_chan_xfer_done(struct phytium_ddma_chan *chan)
 
 		chan->busy = false;
 		if (chan->next_sg == chan->desc->num_sgs) {
-			dev_dbg(chan_to_dev(chan), "xfer complete\n");
+			dev_dbg(chan_to_dev(chan),
+				"channel %d xfer complete\n", chan->id);
 			vchan_cookie_complete(&chan->desc->vdesc);
 			chan->desc = NULL;
 			chan->current_sg = NULL;
@@ -938,7 +939,18 @@ static struct platform_driver phytium_driver = {
 	},
 };
 
-module_platform_driver(phytium_driver);
+static __init int phytium_ddma_init(void)
+{
+	return platform_driver_register(&phytium_driver);
+}
+
+static void __exit phytium_ddma_exit(void)
+{
+	platform_driver_unregister(&phytium_driver);
+}
+
+subsys_initcall(phytium_ddma_init);
+module_exit(phytium_ddma_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Phytium DDMA Controller platform driver");
