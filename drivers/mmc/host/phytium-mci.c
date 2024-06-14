@@ -95,6 +95,7 @@ static void phytium_mci_update_external_clk(struct phytium_mci_host *host, u32 u
 	writel(uhs_reg_value, host->base + MCI_UHS_REG_EXT);
 	while (!(readl(host->base + MCI_CCLK_RDY) & 0x1))
 		cpu_relax();
+
 }
 
 static void phytium_mci_prepare_data(struct phytium_mci_host *host,
@@ -134,7 +135,7 @@ static void phytium_mci_send_cmd(struct phytium_mci_host *host, u32 cmd, u32 arg
 	rc = readl_relaxed_poll_timeout(host->base + MCI_STATUS,
 					 data,
 					 !(data & MCI_STATUS_CARD_BUSY),
-					 0, 100 * 1000);
+					 0, 5000 * 1000);
 	if (rc == -ETIMEDOUT)
 		pr_debug("%s %d, timeout mci_status: 0x%08x\n", __func__, __LINE__, data);
 
@@ -143,7 +144,7 @@ static void phytium_mci_send_cmd(struct phytium_mci_host *host, u32 cmd, u32 arg
 	rc = readl_relaxed_poll_timeout(host->base + MCI_CMD,
 					 data,
 					 !(data & MCI_CMD_START),
-					 0, 100 * 1000);
+					 0, 5000 * 1000);
 	if (rc == -ETIMEDOUT)
 		pr_debug("%s %d, timeout mci_cmd: 0x%08x\n", __func__, __LINE__, data);
 }
@@ -679,6 +680,8 @@ phytium_mci_start_data(struct phytium_mci_host *host, struct mmc_request *mrq,
 		phytium_mci_data_sg_write_2_fifo(host, data);
 
 	spin_lock_irqsave(&host->lock, flags);
+	mod_timer(&host->timeout_timer,
+		  jiffies + msecs_to_jiffies(MMC_REQ_TIMEOUT_MS));
 	sdr_set_bits(host->base + MCI_INT_MASK, cmd_ints_mask | data_ints_mask);
 	if (host->is_use_dma && host->adtc_type == BLOCK_RW_ADTC) {
 		sdr_set_bits(host->base + MCI_DMAC_INT_ENA, dmac_ints_mask);
@@ -694,9 +697,6 @@ phytium_mci_start_data(struct phytium_mci_host *host, struct mmc_request *mrq,
 	wmb(); /* drain writebuffer */
 	writel(rawcmd, host->base + MCI_CMD);
 	spin_unlock_irqrestore(&host->lock, flags);
-
-	mod_timer(&host->timeout_timer,
-		jiffies + msecs_to_jiffies(MMC_REQ_TIMEOUT_MS));
 }
 
 static void phytium_mci_track_cmd_data(struct phytium_mci_host *host,
@@ -756,6 +756,21 @@ static bool phytium_mci_cmd_done(struct phytium_mci_host *host, int events,
 			rsp[1] = readl(host->base + MCI_RESP2);
 			rsp[0] = readl(host->base + MCI_RESP3);
 		} else {
+			/*
+			 * Sometimes get ACMD41 cmd done irq but the respose index still the APP_CMD,
+			 * so polling the mci status entill the respose index change.
+			 */
+			if (cmd->opcode == SD_APP_OP_COND) {
+				int polling_cnt = 20;
+				while (MMC_APP_CMD == MCI_STATUS_RESPOSE_INDEX(readl(host->base + MCI_STATUS))) {
+					udelay(100);
+					polling_cnt --;
+					if (polling_cnt == 0) {
+						dev_info(host->dev, "hw respose index not equal cmd opcode, respose value may error\n");
+						break;
+					}
+				}
+			}
 			rsp[0] = readl(host->base + MCI_RESP0);
 		}
 
@@ -803,13 +818,12 @@ static void phytium_mci_start_command(struct phytium_mci_host *host,
 	}
 
 	spin_lock_irqsave(&host->lock, flags);
+	mod_timer(&host->timeout_timer,
+		  jiffies + msecs_to_jiffies(MMC_REQ_TIMEOUT_MS));
 	sdr_set_bits(host->base + MCI_INT_MASK, cmd_ints_mask);
 	writel(cmd->arg, host->base + MCI_CMDARG);
 	writel(rawcmd, host->base + MCI_CMD);
 	spin_unlock_irqrestore(&host->lock, flags);
-
-	mod_timer(&host->timeout_timer,
-		jiffies + msecs_to_jiffies(MMC_REQ_TIMEOUT_MS));
 }
 
 static void
@@ -1155,27 +1169,15 @@ static irqreturn_t phytium_mci_irq(int irq, void *dev_id)
 	cmd = host->cmd;
 	data = host->data;
 
-#if 0
-	if (((events & event_mask) & MCI_RAW_INTS_SDIO) &&
-	    ((events == 0x10001) || (events == 0x10000) || (events == 0x10040))) {
-		writel(events, host->base + MCI_RAW_INTS);
+	if ((events & event_mask) & MCI_RAW_INTS_SDIO)
 		__phytium_mci_enable_sdio_irq(host, 0);
-		sdio_signal_irq(host->mmc);
-		spin_unlock_irqrestore(&host->lock, flags);
-		goto irq_out;
-	}
-#endif
-	if ((events & event_mask) & MCI_RAW_INTS_SDIO) {
-		__phytium_mci_enable_sdio_irq(host, 0);
-	}
 
 	writel((events & event_mask), host->base + MCI_RAW_INTS);
 	writel(dmac_events, host->base + MCI_DMAC_STATUS);
 	spin_unlock_irqrestore(&host->lock, flags);
 
-	if ((events & event_mask) & MCI_RAW_INTS_SDIO) {
+	if ((events & event_mask) & MCI_RAW_INTS_SDIO)
 		sdio_signal_irq(host->mmc);
-	}
 
 	if (((events & event_mask) == 0) && ((dmac_evt_mask & dmac_events) == 0))
 		goto irq_out;
@@ -1209,12 +1211,12 @@ static irqreturn_t phytium_mci_irq(int irq, void *dev_id)
 		goto irq_out;
 	}
 
-	if ((events & MCI_MASKED_INTS_DTO) && (events & MCI_MASKED_INTS_CMD)) {
+	if (cmd && (events & MCI_MASKED_INTS_DTO) && (events & MCI_MASKED_INTS_CMD)) {
 		phytium_mci_cmd_done(host, events, mrq, cmd);
 		phytium_mci_data_xfer_done(host, (events & data_ints_mask) |
 					    (dmac_events & dmac_ints_mask), mrq, data);
-	} else if (events & MCI_MASKED_INTS_CMD ||
-		  ((events & MCI_INT_MASK_HTO) && (cmd->opcode == SD_SWITCH_VOLTAGE))) {
+	} else if (cmd && (events & MCI_MASKED_INTS_CMD ||
+		  ((events & MCI_INT_MASK_HTO) && (cmd->opcode == SD_SWITCH_VOLTAGE)))) {
 		phytium_mci_cmd_done(host, events, mrq, cmd);
 	} else if (events & MCI_MASKED_INTS_DTO) {
 		phytium_mci_data_xfer_done(host, (events & data_ints_mask) |

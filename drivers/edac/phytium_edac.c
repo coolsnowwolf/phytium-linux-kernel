@@ -2,7 +2,7 @@
 /*
  * Phytium Pe220x EDAC (error detection and correction)
  *
- * Copyright (c) 2023-2024 Phytium Technology Co., Ltd.
+ * Copyright (c) 2019-2023, Phytium Technology Co., Ltd.
  */
 
 #include <linux/ctype.h>
@@ -13,36 +13,35 @@
 #include <linux/of_address.h>
 #include <linux/uaccess.h>
 #include <ras/ras_event.h>
-#include <linux/uuid.h>
 #include "edac_module.h"
 
-#define EDAC_MOD_STR		"phytium_edac"
+#define EDAC_MOD_STR			"phytium_edac"
 
 /* register offset */
-#define ERR_STATUS(n)		(0x10 + ((n)*64))
-#define ERR_CTLR(n)		(0x08 + ((n)*64))
-#define ERR_MISC0(n)		(0x20 + ((n)*64))
-#define ERR_INJECT		0x7C
-#define ERR_DEVID		0xFC8
-#define ERR_GSR			0xE00
+#define ERR_STATUS(n)			(0x10 + ((n) * 64))
+#define ERR_CTLR(n)			(0x08 + ((n) * 64))
+#define ERR_MISC0(n)			(0x20 + ((n) * 64))
+#define ERR_INJECT			0x7C
+#define ERR_DEVID			0xFC8
+#define ERR_GSR				0xE00
 
-#define CTLR_ED			BIT(0)
-#define CTLR_UI			BIT(2)
-#define CTLR_CFI		BIT(8)
+#define CTLR_ED				BIT(0)
+#define CTLR_UI				BIT(2)
+#define CTLR_CFI			BIT(8)
 
-#define MISC0_CEC(x)		((u64)(x) << 32)
+#define MISC0_CEC(x)			((u64)(x) << 32)
 
-#define ERR_STATUS_CLEAR	GENMASK(31, 0)
+#define ERR_STATUS_CLEAR		GENMASK(31, 0)
 
-#define CORRECTED_ERROR		0
-#define UNCORRECTED_ERROR	1
+#define CORRECTED_ERROR			0
+#define UNCORRECTED_ERROR		1
 
-#define MAX_ERR_GROUP		3
+#define MAX_ERR_GROUP			3
 
 struct phytium_edac {
-	struct device *dev;
-	void __iomem **ras_base;
-	struct dentry *dfs;
+	struct device		*dev;
+	void __iomem		**ras_base;
+	struct dentry		*dfs;
 	struct edac_device_ctl_info *edac_dev;
 };
 
@@ -132,7 +131,7 @@ static const struct ras_error_info *pe220x_ras_error[] = {
 };
 
 static inline unsigned int get_error_num(const struct phytium_edac *edac,
-					 int err_group)
+								int err_group)
 {
 	unsigned int error_num = 0;
 
@@ -157,8 +156,8 @@ static inline void phytium_ras_setup(const struct phytium_edac *edac)
 }
 
 static ssize_t phytium_edac_inject_ctrl_write(struct file *filp,
-					      const char __user *buf,
-					      size_t size, loff_t *ppos)
+						   const char __user *buf,
+						   size_t size, loff_t *ppos)
 {
 	int ret = 0;
 	int res = 0;
@@ -206,13 +205,13 @@ static ssize_t phytium_edac_inject_ctrl_write(struct file *filp,
 		goto out;
 	}
 
-	dev_dbg(edac->dev, "inject group%d, error_id: %d\n", error_group,
-		error_id);
+	dev_dbg(edac->dev, "inject group%d, error_id: %d\n",
+			error_group, error_id);
 
-	if (pe220x_ras_error[error_group][error_id].error_type ==
-	    CORRECTED_ERROR) {
+	if (pe220x_ras_error[error_group][error_id].error_type
+			== CORRECTED_ERROR) {
 		writeq(MISC0_CEC(0xFF),
-		       edac->ras_base[error_group] + ERR_MISC0(error_id));
+			edac->ras_base[error_group] + ERR_MISC0(error_id));
 	}
 
 	writel(error_id, edac->ras_base[error_group] + ERR_INJECT);
@@ -223,11 +222,10 @@ out:
 
 static const struct file_operations phytium_edac_debug_inject_fops[] = {
 	{
-		.open = simple_open,
-		.write = phytium_edac_inject_ctrl_write,
-		.llseek = generic_file_llseek,
-	},
-	{}
+	.open = simple_open,
+	.write = phytium_edac_inject_ctrl_write,
+	.llseek = generic_file_llseek, },
+	{ }
 };
 
 static void phytium_edac_create_debugfs_nodes(struct phytium_edac *edac)
@@ -247,8 +245,9 @@ static int phytium_edac_device_add(struct phytium_edac *edac)
 	int res = 0;
 
 	edac_dev = edac_device_alloc_ctl_info(
-		sizeof(struct edac_device_ctl_info), "ras", 1, "soc", 1, 0,
-		NULL, 0, edac_device_alloc_index());
+					sizeof(struct edac_device_ctl_info),
+					      "ras", 1, "soc", 1, 0, NULL,
+					      0, edac_device_alloc_index());
 	if (!edac_dev)
 		res = -ENOMEM;
 
@@ -285,7 +284,7 @@ static int phytium_edac_device_remove(struct phytium_edac *edac)
 }
 
 static int get_error_id(struct phytium_edac *edac, int *error_id,
-			int *error_group)
+						int *error_group)
 {
 	unsigned int error_num = 0;
 	u64 error_bit = 0;
@@ -319,31 +318,32 @@ static int get_error_id(struct phytium_edac *edac, int *error_id,
 }
 
 static void phytium_edac_error_report(struct phytium_edac *edac,
-				      const int error_id, const int error_group)
+				const int error_id, const int error_group)
 {
-	const struct ras_error_info *err_info = pe220x_ras_error[error_group];
+	const struct ras_error_info *err_info =
+		pe220x_ras_error[error_group];
 
 	if (err_info[error_id].error_type == UNCORRECTED_ERROR) {
 		edac_printk(KERN_CRIT, EDAC_MOD_STR, "uncorrected error: %s\n",
-			    err_info[error_id].error_str);
+			err_info[error_id].error_str);
 		edac_device_handle_ue(edac->edac_dev, 0, 0,
-				      err_info[error_id].error_str);
+				err_info[error_id].error_str);
 		/* Report the error via the trace interface */
 		if (IS_ENABLED(CONFIG_RAS))
-			trace_non_standard_event( (guid_t *)&NULL_UUID_LE,
-				(guid_t *)&NULL_UUID_LE, EDAC_MOD_STR,
-				SEV_RECOVERABLE, err_info[error_id].error_str,
-				strlen(err_info[error_id].error_str));
+			trace_non_standard_event(&NULL_GUID, &NULL_GUID,
+					EDAC_MOD_STR, SEV_RECOVERABLE,
+					err_info[error_id].error_str,
+					strlen(err_info[error_id].error_str));
 	} else {
 		edac_printk(KERN_CRIT, EDAC_MOD_STR, "corrected error: %s\n",
-			    err_info[error_id].error_str);
+			err_info[error_id].error_str);
 		edac_device_handle_ce(edac->edac_dev, 0, 0,
-				      err_info[error_id].error_str);
+				err_info[error_id].error_str);
 		if (IS_ENABLED(CONFIG_RAS))
-			trace_non_standard_event( (guid_t *)&NULL_UUID_LE,
-				(guid_t *)&NULL_UUID_LE, EDAC_MOD_STR,
-				SEV_CORRECTED, err_info[error_id].error_str,
-				strlen(err_info[error_id].error_str));
+			trace_non_standard_event(&NULL_GUID, &NULL_GUID,
+					EDAC_MOD_STR, SEV_CORRECTED,
+					err_info[error_id].error_str,
+					strlen(err_info[error_id].error_str));
 	}
 }
 
@@ -352,13 +352,12 @@ static void phytium_edac_error_report(struct phytium_edac *edac,
  * interrupt when next correct error event
  */
 static void phytium_edac_clear_error_status(struct phytium_edac *edac,
-					    const int error_id,
-					    const int error_group)
+				const int error_id, const int error_group)
 {
-	writeq(MISC0_CEC(0XFE),
-	       edac->ras_base[error_group] + ERR_MISC0(error_id));
-	writeq(GENMASK(31, 0),
-	       edac->ras_base[error_group] + ERR_STATUS(error_id));
+	writeq(MISC0_CEC(0XFE), edac->ras_base[error_group] +
+			ERR_MISC0(error_id));
+	writeq(GENMASK(31, 0), edac->ras_base[error_group] +
+			ERR_STATUS(error_id));
 }
 
 static irqreturn_t phytium_edac_isr(int irq, void *dev_id)
@@ -397,8 +396,8 @@ static int phytium_edac_probe(struct platform_device *pdev)
 	edac->dev = &pdev->dev;
 	platform_set_drvdata(pdev, edac);
 
-	edac->ras_base = devm_kcalloc(&pdev->dev, 3, sizeof(*edac->ras_base),
-				      GFP_KERNEL);
+	edac->ras_base = devm_kcalloc(&pdev->dev, 3,
+			sizeof(*edac->ras_base), GFP_KERNEL);
 	if (!edac->ras_base) {
 		return -ENOMEM;
 		goto out;
@@ -438,10 +437,12 @@ static int phytium_edac_probe(struct platform_device *pdev)
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = devm_request_irq(&pdev->dev, irq, phytium_edac_isr,
-				       IRQF_SHARED, EDAC_MOD_STR, edac);
+		ret = devm_request_irq(&pdev->dev, irq,
+					  phytium_edac_isr, IRQF_SHARED,
+					  EDAC_MOD_STR, edac);
 		if (ret) {
-			dev_err(&pdev->dev, "could not request irq %d\n", irq);
+			dev_err(&pdev->dev,
+				"could not request irq %d\n", irq);
 			goto out;
 		}
 	}
@@ -469,7 +470,7 @@ static struct platform_driver phytium_edac_driver = {
 	.probe = phytium_edac_probe,
 	.remove = phytium_edac_remove,
 	.driver = {
-		.name = "phytiumi-pe220x-edac",
+		.name = "phytium-edac",
 		.of_match_table = phytium_edac_of_match,
 	},
 };
@@ -477,4 +478,4 @@ static struct platform_driver phytium_edac_driver = {
 module_platform_driver(phytium_edac_driver);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Huang Jie <huangjie1663@phytium.com.cn>");
+MODULE_AUTHOR("Huangjie <huangjie1663@phytium.com.cn>");

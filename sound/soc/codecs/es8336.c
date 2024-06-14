@@ -30,6 +30,7 @@
 #include <linux/irq.h>
 #include <linux/regmap.h>
 #include "es8336.h"
+#define ES8336_MUTE (1 << 5)
 
 static struct snd_soc_component *es8336_component;
 
@@ -71,7 +72,7 @@ struct es8336_priv {
 	struct gpio_desc *hp_det_gpio;
 	bool muted;
 	bool hp_inserted;
-
+	bool spk_active_level;
 	u8 mic_src;
 	int pwr_count;
 };
@@ -90,7 +91,9 @@ static int es8336_reset(struct snd_soc_component *component)
 
 static void es8336_enable_spk(struct es8336_priv *es8336, bool enable)
 {
-	gpiod_set_value(es8336->spk_ctl_gpio, enable);
+	bool level;
+	level = enable ? es8336->spk_active_level : !es8336->spk_active_level;
+	gpiod_set_value(es8336->spk_ctl_gpio, level);
 }
 
 static const DECLARE_TLV_DB_SCALE(dac_vol_tlv, -9600, 50, 1);
@@ -666,17 +669,18 @@ static int es8336_mute(struct snd_soc_dai *dai, int mute, int direction)
 	struct es8336_priv *es8336 = snd_soc_component_get_drvdata(component);
 
 	es8336->muted = mute;
-	if (mute) {
+	if (!es8336->hp_inserted)
+		es8336_enable_spk(es8336, true);
+	else
 		es8336_enable_spk(es8336, false);
-		msleep(100);
-		snd_soc_component_write(component, ES8336_DAC_SET1_REG30, 0x20);
-	} else if (snd_soc_dai_stream_active(dai, SNDRV_PCM_STREAM_PLAYBACK)) {
-		snd_soc_component_write(component, ES8336_DAC_SET1_REG30, 0x00);
-		msleep(130);
-		if (!es8336->hp_inserted)
-			es8336_enable_spk(es8336, true);
-	}
-	return 0;
+	if (direction)
+		return snd_soc_component_update_bits(dai->component, ES8336_ADC_MUTE_REG26,
+				ES8336_MUTE,
+				mute ? ES8336_MUTE : 0);
+	else
+		return snd_soc_component_update_bits(dai->component, ES8336_DAC_SET1_REG30,
+				ES8336_MUTE,
+				mute ? ES8336_MUTE : 0);
 }
 
 static int es8336_set_bias_level(struct snd_soc_component *component,
@@ -949,6 +953,7 @@ static int es8336_i2c_probe(struct i2c_client *i2c)
 	struct es8336_priv *es8336;
 	int ret = -1;
 	int hp_irq;
+	int active_level = 0;
 
 	es8336 = devm_kzalloc(&i2c->dev, sizeof(*es8336), GFP_KERNEL);
 	if (!es8336)
@@ -970,6 +975,7 @@ static int es8336_i2c_probe(struct i2c_client *i2c)
 
 	es8336->spk_ctl_gpio = devm_gpiod_get_index_optional(&i2c->dev, "sel", 0,
 							GPIOD_OUT_HIGH);
+	device_property_read_u32(&i2c->dev, "spk-active-level", &active_level);
 	ret = of_property_read_u8(i2c->dev.of_node, "mic-src", &es8336->mic_src);
 	if (ret != 0) {
 		dev_dbg(&i2c->dev, "mic1-src return %d", ret);
@@ -979,8 +985,10 @@ static int es8336_i2c_probe(struct i2c_client *i2c)
 
 	if (IS_ERR_OR_NULL(es8336->spk_ctl_gpio))
 		dev_info(&i2c->dev, "Can not get spk_ctl_gpio\n");
-	else
+	else {
+		es8336->spk_active_level = active_level;
 		es8336_enable_spk(es8336, false);
+	}
 
 	es8336->hp_det_gpio = devm_gpiod_get_index_optional(&i2c->dev, "det", 0,
 							GPIOD_IN);
@@ -1005,7 +1013,7 @@ static int es8336_i2c_probe(struct i2c_client *i2c)
 				      msecs_to_jiffies(es8336->debounce_time));
 	}
 
-	ret = snd_soc_register_component(&i2c->dev,
+	ret = devm_snd_soc_register_component(&i2c->dev,
 				     &soc_component_dev_es8336,
 				     &es8336_dai, 1);
 
@@ -1014,7 +1022,7 @@ static int es8336_i2c_probe(struct i2c_client *i2c)
 
 static void es8336_i2c_remove(struct i2c_client *client)
 {
-	kfree(i2c_get_clientdata(client));
+
 }
 
 static void es8336_i2c_shutdown(struct i2c_client *client)
