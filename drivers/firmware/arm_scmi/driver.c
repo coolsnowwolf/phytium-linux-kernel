@@ -51,6 +51,8 @@ static LIST_HEAD(scmi_list);
 static DEFINE_MUTEX(scmi_list_mutex);
 /* Track the unique id for the transfers for debug & profiling purpose */
 static atomic_t transfer_last_id;
+/* Protection for scmi xfer, prevent transmission timeout */
+static DEFINE_MUTEX(scmi_xfer_mutex);
 
 /**
  * struct scmi_xfers_info - Structure to manage transfer information
@@ -359,7 +361,6 @@ int scmi_do_xfer(const struct scmi_handle *handle, struct scmi_xfer *xfer)
 	struct scmi_info *info = handle_to_scmi_info(handle);
 	struct device *dev = info->dev;
 	struct scmi_chan_info *cinfo;
-	unsigned long flags;
 
 	cinfo = idr_find(&info->tx_idr, xfer->hdr.protocol_id);
 	if (unlikely(!cinfo))
@@ -369,6 +370,9 @@ int scmi_do_xfer(const struct scmi_handle *handle, struct scmi_xfer *xfer)
 	xfer->hdr.poll_completion = true;
 #endif
 
+	/* lock scmi xfer, too many scmi xfers may cause timeout */
+	mutex_lock(&scmi_xfer_mutex);
+
 	trace_scmi_xfer_begin(xfer->transfer_id, xfer->hdr.id,
 			      xfer->hdr.protocol_id, xfer->hdr.seq,
 			      xfer->hdr.poll_completion);
@@ -376,23 +380,21 @@ int scmi_do_xfer(const struct scmi_handle *handle, struct scmi_xfer *xfer)
 	ret = info->desc->ops->send_message(cinfo, xfer);
 	if (ret < 0) {
 		dev_dbg(dev, "Failed to send message %d\n", ret);
+		mutex_unlock(&scmi_xfer_mutex);
 		return ret;
 	}
 
 	if (xfer->hdr.poll_completion) {
-		ktime_t stop;
-
-		spin_lock_irqsave(&xfer->lock, flags);
-		stop = ktime_add_ms(ktime_get(),
-				    info->desc->max_rx_timeout_ms);
+		ktime_t stop = ktime_add_ms(ktime_get(),
+					    info->desc->max_rx_timeout_ms);
 
 		spin_until_cond(scmi_xfer_done_no_timeout(cinfo, xfer, stop));
 
-		if (ktime_before(ktime_get(), stop))
+		if (ktime_before(ktime_get(), stop) ||
+		    info->desc->ops->poll_done(cinfo, xfer))
 			info->desc->ops->fetch_response(cinfo, xfer);
 		else
 			ret = -ETIMEDOUT;
-		spin_unlock_irqrestore(&xfer->lock, flags);
 	} else {
 		/* And we wait for the response. */
 		timeout = msecs_to_jiffies(info->desc->max_rx_timeout_ms);
@@ -411,6 +413,7 @@ int scmi_do_xfer(const struct scmi_handle *handle, struct scmi_xfer *xfer)
 
 	trace_scmi_xfer_end(xfer->transfer_id, xfer->hdr.id,
 			    xfer->hdr.protocol_id, xfer->hdr.seq, ret);
+	mutex_unlock(&scmi_xfer_mutex);
 
 	return ret;
 }
@@ -653,7 +656,6 @@ static int __scmi_xfer_info_init(struct scmi_info *sinfo,
 
 		xfer->tx.buf = xfer->rx.buf;
 		init_completion(&xfer->done);
-		spin_lock_init(&xfer->lock);
 	}
 
 	spin_lock_init(&info->xfer_lock);
