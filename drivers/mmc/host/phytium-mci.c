@@ -37,6 +37,8 @@
 #include <linux/delay.h>
 #include "phytium-mci.h"
 
+#define PHYTIUM_MMC_DRIVER_VERSION "1.0.0"
+
 static const u32 cmd_ints_mask = MCI_INT_MASK_RE | MCI_INT_MASK_CMD | MCI_INT_MASK_RCRC |
 				 MCI_INT_MASK_RTO | MCI_INT_MASK_HTO | MCI_RAW_INTS_HLE;
 
@@ -150,10 +152,17 @@ static void phytium_mci_send_cmd(struct phytium_mci_host *host, u32 cmd, u32 arg
 
 static void phytium_mci_update_cmd11(struct phytium_mci_host *host, u32 cmd)
 {
+	int rc;
+	u32 data;
+
 	writel(MCI_CMD_START | cmd, host->base + MCI_CMD);
 
-	while (readl(host->base + MCI_CMD) & MCI_CMD_START)
-		cpu_relax();
+	rc = readl_relaxed_poll_timeout(host->base + MCI_CMD,
+					 data,
+					 !(data & MCI_CMD_START),
+					 0, 100 * 1000);
+	if (rc == -ETIMEDOUT)
+		pr_debug("%s %d, timeout mci_cmd: 0x%08x\n", __func__, __LINE__, data);
 }
 
 static void phytium_mci_set_clk(struct phytium_mci_host *host, struct mmc_ios *ios)
@@ -870,6 +879,13 @@ static void phytium_mci_ops_request(struct mmc_host *mmc, struct mmc_request *mr
 	if (rc == -ETIMEDOUT)
 		pr_debug("%s %d, timeout mci_status: 0x%08x\n", __func__, __LINE__, data);
 
+	rc = readl_relaxed_poll_timeout(host->base + MCI_CMD,
+					 data,
+					 !(data & MCI_CMD_START),
+					 0, 500 * 1000);
+	if (rc == -ETIMEDOUT)
+		pr_debug("%s %d, timeout mci_cmd.start_cmd bit clear: 0x%08x\n", __func__, __LINE__, data);
+
 	dev_dbg(host->dev, "%s %d: cmd:%d arg:0x%x\n", __func__, __LINE__,
 		mrq->cmd->opcode, mrq->cmd->arg);
 
@@ -1577,3 +1593,4 @@ EXPORT_SYMBOL(phytium_mci_common_probe);
 MODULE_DESCRIPTION("Phytium Multimedia Card Interface driver");
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Cheng Quan <chengquan@phytium.com.cn>");
+MODULE_VERSION(PHYTIUM_MMC_DRIVER_VERSION);

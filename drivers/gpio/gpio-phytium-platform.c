@@ -18,6 +18,8 @@
 
 #include "gpio-phytium-core.h"
 
+#define GPIO_PLAT_DRIVER_VERSION "1.1.2"
+
 static const struct of_device_id phytium_gpio_of_match[] = {
 	{ .compatible = "phytium,gpio", },
 	{ }
@@ -98,7 +100,7 @@ static int phytium_gpio_probe(struct platform_device *pdev)
 	girq->handler = handle_bad_irq;
 	girq->default_type = IRQ_TYPE_NONE;
 
-	for (irq_count = 0; irq_count < gpio->ngpio[0]; irq_count++) {
+	for (irq_count = 0; irq_count < platform_irq_count(pdev); irq_count++) {
 		gpio->irq[irq_count] = -ENXIO;
 		gpio->irq[irq_count] = platform_get_irq(pdev, irq_count);
 		if (gpio->irq[irq_count] < 0) {
@@ -202,3 +204,4 @@ module_platform_driver(phytium_gpio_driver);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Chen Baozi <chenbaozi@phytium.com.cn>");
 MODULE_DESCRIPTION("Phytium GPIO driver");
+MODULE_VERSION(GPIO_PLAT_DRIVER_VERSION);

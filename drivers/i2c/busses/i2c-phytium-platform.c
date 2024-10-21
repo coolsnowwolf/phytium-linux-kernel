@@ -164,7 +164,6 @@ static int phytium_i2c_plat_probe(struct platform_device *pdev)
 		0, 100000, 400000, 1000000, 3400000
 	};
 
-
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
@@ -361,4 +360,5 @@ module_platform_driver(phytium_i2c_driver);
 MODULE_ALIAS("platform:i2c-phytium");
 MODULE_AUTHOR("Chen Baozi <chenbaozi@phytium.com.cn>");
 MODULE_DESCRIPTION("Phytium I2C bus adapter");
+MODULE_VERSION(I2C_PHYTIUM_DRV_VERSION);
 MODULE_LICENSE("GPL");

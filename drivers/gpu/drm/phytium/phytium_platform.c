@@ -238,7 +238,22 @@ static int phytium_platform_probe(struct platform_device *pdev)
 {
 	struct phytium_display_private *priv = NULL;
 	struct drm_device *dev = NULL;
+	struct phytium_device_info *phytium_info = NULL;
 	int ret = 0;
+
+	if (pdev->dev.of_node) {
+		phytium_info = (struct phytium_device_info *)of_device_get_match_data(&pdev->dev);
+		if (phytium_info) {
+			if (phytium_info->platform_mask & BIT(PHYTIUM_PLATFORM_PE220X))
+				phytium_display_drm_driver.name = "pe220x";
+		}
+	} else if (has_acpi_companion(&pdev->dev)) {
+		phytium_info = (struct phytium_device_info *)acpi_device_get_match_data(&pdev->dev);
+		if (phytium_info) {
+			if (phytium_info->platform_mask & BIT(PHYTIUM_PLATFORM_PE220X))
+				phytium_display_drm_driver.name = "pe220x";
+		}
+	}
 
 	dev = drm_dev_alloc(&phytium_display_drm_driver, &pdev->dev);
 	if (IS_ERR(dev)) {
@@ -333,6 +348,7 @@ static const struct phytium_device_info pe220x_info = {
 	.address_mask = PE220X_DC_ADDRESS_MASK,
 	.backlight_max = PE220X_DP_BACKLIGHT_MAX,
 	.backlight_min = PE220X_DP_BACKLIGHT_MIN,
+	.bmc_mode = false,
 };
 
 static const struct of_device_id display_of_match[] = {

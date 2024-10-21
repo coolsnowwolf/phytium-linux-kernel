@@ -36,6 +36,8 @@
 
 #include "hda_intel_trace.h"
 
+#define PHYTIUM_HDA_V1_VERSION "1.0.0"
+
 /* position fix mode */
 enum {
 	POS_FIX_AUTO,
@@ -255,37 +257,6 @@ static int azx_position_ok(struct azx *chip, struct azx_dev *azx_dev)
 	azx_dev->core.start_wallclk += wallclk;
 
 	return 1; /* OK, it's fine */
-}
-
-static int hda_ft_dma_configure(struct device *dev)
-{
-	const struct of_device_id *match_of;
-	const struct acpi_device_id *match_acpi;
-
-	if (dev->of_node) {
-		match_of = of_match_device(dev->driver->of_match_table, dev);
-		if (!match_of) {
-			dev_err(dev, "Error DT match data is missing\n");
-			return -ENODEV;
-		}
-		set_dma_ops(dev, NULL);
-		/*
-		 * Because there is no way to transfer to non-coherent dma in
-		 * of_dma_configure if 'dma-coherent' is described in DT,
-		 * use acpi_dma_configure to alloc dma_ops correctly.
-		 */
-		acpi_dma_configure(dev, DEV_DMA_NON_COHERENT);
-	} else if (has_acpi_companion(dev)) {
-		match_acpi = acpi_match_device(dev->driver->acpi_match_table, dev);
-		if (!match_acpi) {
-			dev_err(dev, "Error ACPI match data is missing\n");
-			return -ENODEV;
-		}
-		set_dma_ops(dev, NULL);
-		acpi_dma_configure(dev, DEV_DMA_NON_COHERENT);
-	}
-
-	return 0;
 }
 
 /* The work for pending PCM period updates. */
@@ -855,6 +826,7 @@ static int azx_first_init(struct azx *chip)
 	unsigned int dma_bits = 64;
 
 	struct resource *res;
+	const struct acpi_device_id *match;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	hda->regs = devm_ioremap_resource(hddev, res);
@@ -892,9 +864,15 @@ static int azx_first_init(struct azx *chip)
 			chip->align_buffer_size = 1;
 	}
  
-	err = hda_ft_dma_configure(hddev);
-	if (err < 0)
-		return err;
+	if (has_acpi_companion(hddev)) {
+		match = acpi_match_device(hddev->driver->acpi_match_table, hddev);
+		if (!match) {
+			dev_err(hddev, "Error ACPI match data is missing\n");
+			return -ENODEV;
+		}
+		set_dma_ops(hddev, NULL);
+		acpi_dma_configure(hddev, DEV_DMA_NON_COHERENT);
+	}
 
 	/* allow 64bit DMA address if supported by H/W */
 	if (!(gcap & AZX_GCAP_64OK))
@@ -1247,3 +1225,4 @@ module_platform_driver(ft_platform_hda);
 
 MODULE_DESCRIPTION("FT HDA bus driver");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION(PHYTIUM_HDA_V1_VERSION);

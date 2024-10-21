@@ -40,6 +40,9 @@
 #include <net/ncsi.h>
 #include "macb.h"
 
+#define MAX_RING_ADDR_ALLOC_TIMES 3
+#define RING_ADDR_INTERVAL 128
+
 #define MACB_RX_BUFFER_SIZE	128
 #define RX_BUFFER_MULTIPLE	64  /* bytes */
 
@@ -422,11 +425,14 @@ static int phytium_mac_config(struct macb *bp)
 
 	netdev_dbg(bp->dev, "phytium mac config");
 
-	old_ncr = ncr = macb_readl(bp, NCR);
-	old_ctrl = ctrl = macb_or_gem_readl(bp, NCFGR);
+	old_ncr = macb_readl(bp, NCR);
+	ncr = old_ncr;
+	old_ctrl = macb_or_gem_readl(bp, NCFGR);
+	ctrl = old_ctrl;
 
 	ncr &= ~(GEM_BIT(ENABLE_HS_MAC) | MACB_BIT(2PT5G));
 	ctrl &= ~(GEM_BIT(SGMIIEN) | GEM_BIT(PCSSEL) | MACB_BIT(SPD) | MACB_BIT(FD));
+
 	if (macb_is_gem(bp))
 		ctrl &= ~GEM_BIT(GBE);
 
@@ -473,6 +479,7 @@ static void phytium_usx_pcs_link_up(struct macb *bp)
 
 	config &= ~(GEM_BIT(TX_SCR_BYPASS) | GEM_BIT(RX_SCR_BYPASS));
 	// reset
+	config &= ~(GEM_BIT(SIGNAL_OK) | GEM_BIT(TX_EN));
 	config |= GEM_BIT(RX_SYNC_RESET);
 
 	gem_writel(bp, USX_CONTROL, config);
@@ -484,7 +491,7 @@ static void phytium_usx_pcs_link_up(struct macb *bp)
 	gem_writel(bp, USX_CONTROL, config);
 }
 
-static void phytium_pe220x_sel_clk(struct macb *bp)
+static void phytium_gem1p0_sel_clk(struct macb *bp)
 {
 	int speed = 0;
 	dev_dbg(&bp->pdev->dev, "phytium pe220x sel clk config\n");
@@ -609,6 +616,32 @@ static void phytium_pe220x_sel_clk(struct macb *bp)
 	return;
 }
 
+static void phytium_gem2p0_sel_clk(struct macb *bp)
+{
+	if (bp->phy_interface == PHY_INTERFACE_MODE_SGMII) {
+		if (bp->speed == SPEED_100 || bp->speed == SPEED_10) {
+			gem_writel(bp, SRC_SEL_LN, 0x1); /*0x1c04*/
+			gem_writel(bp, DIV_SEL1_LN, 0x1); /*0x1c0c*/
+		}
+	}
+
+	if (bp->speed == SPEED_100 || bp->speed == SPEED_10)
+		gem_writel(bp, HS_MAC_CONFIG, GEM_BFINS(HS_MAC_SPEED, HS_SPEED_100M,
+							gem_readl(bp, HS_MAC_CONFIG)));
+	else if (bp->speed == SPEED_1000)
+		gem_writel(bp, HS_MAC_CONFIG, GEM_BFINS(HS_MAC_SPEED, HS_SPEED_1000M,
+							gem_readl(bp, HS_MAC_CONFIG)));
+	else if (bp->speed == SPEED_2500)
+		gem_writel(bp, HS_MAC_CONFIG, GEM_BFINS(HS_MAC_SPEED, HS_SPEED_2500M,
+							gem_readl(bp, HS_MAC_CONFIG)));
+	else if (bp->speed == SPEED_5000)
+		gem_writel(bp, HS_MAC_CONFIG, GEM_BFINS(HS_MAC_SPEED, HS_SPEED_5000M,
+							gem_readl(bp, HS_MAC_CONFIG)));
+	else if (bp->speed == SPEED_10000)
+		gem_writel(bp, HS_MAC_CONFIG, GEM_BFINS(HS_MAC_SPEED, HS_SPEED_10000M,
+							gem_readl(bp, HS_MAC_CONFIG)));
+}
+
 static void macb_handle_link_change(struct net_device *dev)
 {
 	struct macb *bp = netdev_priv(dev);
@@ -664,7 +697,7 @@ static void macb_handle_link_change(struct net_device *dev)
 			macb_set_tx_clk(bp->tx_clk, phydev->speed, dev);
 
 			/* phytium need hwclock */
-			if ((bp->caps & MACB_CAPS_SEL_CLK_HW) && bp->sel_clk_hw)
+			if ((bp->caps & MACB_CAPS_SEL_CLK) && bp->sel_clk_hw)
 				bp->sel_clk_hw(bp);
 
 			netif_carrier_on(dev);
@@ -1154,6 +1187,7 @@ static void gem_rx_refill(struct macb_queue *queue)
 				break;
 			}
 
+			queue->rx_prepared_head++;
 			queue->rx_skbuff[entry] = skb;
 
 			if (entry == bp->rx_ring_size - 1)
@@ -1172,7 +1206,6 @@ static void gem_rx_refill(struct macb_queue *queue)
 			dma_wmb();
 			desc->addr &= ~MACB_BIT(RX_USED);
 		}
-		queue->rx_prepared_head++;
 	}
 
 	/* Make descriptor updates visible to hardware */
@@ -1244,6 +1277,15 @@ static int gem_rx(struct macb_queue *queue, int budget)
 			queue->stats.rx_dropped++;
 			break;
 		}
+
+		len = ctrl & bp->rx_frm_len_mask;
+		if (unlikely(len <= 0 || len > bp->rx_buffer_size)) {
+			netdev_err(bp->dev, "illegal skb len: %d\n", len);
+			bp->dev->stats.rx_dropped++;
+			queue->stats.rx_dropped++;
+			break;
+		}
+
 		skb = queue->rx_skbuff[entry];
 		if (unlikely(!skb)) {
 			netdev_err(bp->dev,
@@ -1254,7 +1296,6 @@ static int gem_rx(struct macb_queue *queue, int budget)
 		}
 		/* now everything is ready for receiving packet */
 		queue->rx_skbuff[entry] = NULL;
-		len = ctrl & bp->rx_frm_len_mask;
 
 		netdev_vdbg(bp->dev, "gem_rx %u (len %u)\n", entry, len);
 
@@ -2174,27 +2215,48 @@ static void macb_free_rx_buffers(struct macb *bp)
 
 static void macb_free_consistent(struct macb *bp)
 {
+	struct macb_dma_desc *tx_ring_base = NULL;
+	struct macb_dma_desc *rx_ring_base = NULL;
+	dma_addr_t tx_ring_base_addr;
+	dma_addr_t rx_ring_base_addr;
 	struct macb_queue *queue;
 	unsigned int q;
 	int size;
 
 	bp->macbgem_ops.mog_free_rx_buffers(bp);
 
+	queue = bp->queues;
+	if (queue->tx_ring) {
+		tx_ring_base = queue->tx_ring;
+		tx_ring_base_addr = queue->tx_ring_dma;
+	}
+	if (queue->rx_ring) {
+		rx_ring_base = queue->rx_ring;
+		rx_ring_base_addr = queue->rx_ring_dma;
+	}
+
 	for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue) {
 		kfree(queue->tx_skb);
 		queue->tx_skb = NULL;
-		if (queue->tx_ring) {
-			size = TX_RING_BYTES(bp) + bp->tx_bd_rd_prefetch;
-			dma_free_coherent(&bp->pdev->dev, size,
-					  queue->tx_ring, queue->tx_ring_dma);
+		if (queue->tx_ring)
 			queue->tx_ring = NULL;
-		}
-		if (queue->rx_ring) {
-			size = RX_RING_BYTES(bp) + bp->rx_bd_rd_prefetch;
-			dma_free_coherent(&bp->pdev->dev, size,
-					  queue->rx_ring, queue->rx_ring_dma);
+		if (queue->rx_ring)
 			queue->rx_ring = NULL;
-		}
+	}
+
+	if (tx_ring_base) {
+		size = bp->num_queues * (TX_RING_BYTES(bp) +
+					 bp->tx_bd_rd_prefetch +
+					 RING_ADDR_INTERVAL);
+		dma_free_coherent(&bp->pdev->dev, size, tx_ring_base,
+				  tx_ring_base_addr);
+	}
+	if (rx_ring_base) {
+		size = bp->num_queues * (RX_RING_BYTES(bp) +
+					 bp->rx_bd_rd_prefetch +
+					 RING_ADDR_INTERVAL);
+		dma_free_coherent(&bp->pdev->dev, size, rx_ring_base,
+				  rx_ring_base_addr);
 	}
 }
 
@@ -2234,17 +2296,87 @@ static int macb_alloc_rx_buffers(struct macb *bp)
 	return 0;
 }
 
+static int macb_queue_phyaddr_check(struct macb *bp, dma_addr_t ring_base_addr,
+				    int offset)
+{
+	u32 bus_addr_high;
+	int i;
+
+	bus_addr_high = upper_32_bits(ring_base_addr);
+	for (i = 1; i < bp->num_queues; i++) {
+		ring_base_addr += offset;
+		if (bus_addr_high != upper_32_bits(ring_base_addr))
+			return -1;
+	}
+
+	return 0;
+}
+
 static int macb_alloc_consistent(struct macb *bp)
 {
+	struct macb_dma_desc *tx_ring_base, *rx_ring_base;
+	dma_addr_t tx_ring_base_addr, rx_ring_base_addr;
 	struct macb_queue *queue;
+	int tx_offset, rx_offset;
+	int tx_size, rx_size;
 	unsigned int q;
+	int ret, i;
 	int size;
 
+	tx_offset = TX_RING_BYTES(bp) + bp->tx_bd_rd_prefetch +
+		    RING_ADDR_INTERVAL;
+	tx_size = bp->num_queues * tx_offset;
+	for (i = 0; i < MAX_RING_ADDR_ALLOC_TIMES + 1; i++) {
+		if (i == MAX_RING_ADDR_ALLOC_TIMES)
+			return -ENOMEM;
+
+		tx_ring_base = dma_alloc_coherent(&bp->pdev->dev, tx_size,
+						  &tx_ring_base_addr,
+						  GFP_KERNEL);
+		if (!tx_ring_base)
+			continue;
+
+		ret = macb_queue_phyaddr_check(bp, tx_ring_base_addr,
+					       tx_offset);
+		if (ret) {
+			dma_free_coherent(&bp->pdev->dev, tx_size, tx_ring_base,
+					  tx_ring_base_addr);
+			continue;
+		} else {
+			break;
+		}
+	}
+
+	rx_offset = RX_RING_BYTES(bp) + bp->rx_bd_rd_prefetch +
+		    RING_ADDR_INTERVAL;
+	rx_size = bp->num_queues * rx_offset;
+	for (i = 0; i < MAX_RING_ADDR_ALLOC_TIMES + 1; i++) {
+		if (i == MAX_RING_ADDR_ALLOC_TIMES) {
+			dma_free_coherent(&bp->pdev->dev, tx_size, tx_ring_base,
+					  tx_ring_base_addr);
+			return -ENOMEM;
+		}
+
+		rx_ring_base = dma_alloc_coherent(&bp->pdev->dev, rx_size,
+						  &rx_ring_base_addr,
+						  GFP_KERNEL);
+		if (!rx_ring_base)
+			continue;
+
+		ret = macb_queue_phyaddr_check(bp, rx_ring_base_addr,
+					       rx_offset);
+		if (ret) {
+			dma_free_coherent(&bp->pdev->dev, rx_size, rx_ring_base,
+					  rx_ring_base_addr);
+			continue;
+		} else {
+			break;
+		}
+	}
+
 	for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue) {
-		size = TX_RING_BYTES(bp) + bp->tx_bd_rd_prefetch;
-		queue->tx_ring = dma_alloc_coherent(&bp->pdev->dev, size,
-						    &queue->tx_ring_dma,
-						    GFP_KERNEL);
+		queue->tx_ring = (void *)tx_ring_base + q * tx_offset;
+		queue->tx_ring_dma = tx_ring_base_addr + q * tx_offset;
 		if (!queue->tx_ring)
 			goto out_err;
 		netdev_dbg(bp->dev,
@@ -2253,13 +2385,12 @@ static int macb_alloc_consistent(struct macb *bp)
 			   queue->tx_ring);
 
 		size = bp->tx_ring_size * sizeof(struct macb_tx_skb);
-		queue->tx_skb = kmalloc(size, GFP_KERNEL);
+		queue->tx_skb = kzalloc(size, GFP_KERNEL);
 		if (!queue->tx_skb)
 			goto out_err;
 
-		size = RX_RING_BYTES(bp) + bp->rx_bd_rd_prefetch;
-		queue->rx_ring = dma_alloc_coherent(&bp->pdev->dev, size,
-						 &queue->rx_ring_dma, GFP_KERNEL);
+		queue->rx_ring = (void *)rx_ring_base + q * rx_offset;
+		queue->rx_ring_dma = rx_ring_base_addr + q * rx_offset;
 		if (!queue->rx_ring)
 			goto out_err;
 		netdev_dbg(bp->dev,
@@ -2293,6 +2424,15 @@ static void gem_init_rings(struct macb *bp)
 		queue->tx_head = 0;
 		queue->tx_tail = 0;
 
+		for (i = 0; i < bp->rx_ring_size; i++) {
+			desc = macb_rx_desc(queue, i);
+			desc->ctrl = 0;
+			/* make sure ctrl is cleared first,
+			 * and bit RX_USED is set to avoid a race.
+			 */
+			dma_wmb();
+			desc->addr |= MACB_BIT(RX_USED);
+		}
 		queue->rx_tail = 0;
 		queue->rx_prepared_head = 0;
 
@@ -2496,11 +2636,12 @@ static void macb_init_hw(struct macb *bp)
 	if ((bp->caps & MACB_CAPS_JUMBO) && bp->jumbo_max_len)
 		gem_writel(bp, JML, bp->jumbo_max_len);
 
+	gem_writel(bp, AXI_PIPE, 0x1010);
 	if (bp->phy_interface == PHY_INTERFACE_MODE_USXGMII ||
 	    bp->phy_interface == PHY_INTERFACE_MODE_5GBASER ||
 	    bp->phy_interface == PHY_INTERFACE_MODE_2500BASEX) {
 		/* phytium need hwclock */
-		if (bp->caps & MACB_CAPS_SEL_CLK_HW)
+		if (bp->caps & MACB_CAPS_SEL_CLK)
 			bp->sel_clk_hw(bp);
 		phytium_mac_config(bp);
 		if (bp->link)
@@ -3409,6 +3550,72 @@ static int gem_set_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd)
 	return ret;
 }
 
+static int macb_get_link_ksettings(struct net_device *ndev,
+				   struct ethtool_link_ksettings *kset)
+{
+	int ret = 0;
+	struct macb *bp = netdev_priv(ndev);
+	u32 supported = 0;
+	u32 advertising = 0;
+
+	if (!ndev->phydev) {
+		if (bp->phy_interface == PHY_INTERFACE_MODE_USXGMII ||
+		    bp->phy_interface == PHY_INTERFACE_MODE_XGMII) {
+			supported = SUPPORTED_10000baseT_Full
+				| SUPPORTED_FIBRE | SUPPORTED_Pause;
+			advertising = ADVERTISED_10000baseT_Full
+				| ADVERTISED_FIBRE | ADVERTISED_Pause;
+			kset->base.port = PORT_FIBRE;
+			kset->base.transceiver = XCVR_INTERNAL;
+		} else if (bp->phy_interface == PHY_INTERFACE_MODE_SGMII) {
+			supported = SUPPORTED_2500baseX_Full | SUPPORTED_1000baseT_Full
+				| SUPPORTED_100baseT_Full | SUPPORTED_10baseT_Full
+				| SUPPORTED_FIBRE | SUPPORTED_Pause;
+			advertising = ADVERTISED_2500baseX_Full | ADVERTISED_1000baseT_Full
+				| ADVERTISED_100baseT_Full | ADVERTISED_10baseT_Full
+				| ADVERTISED_FIBRE | ADVERTISED_Pause;
+			kset->base.port = PORT_FIBRE;
+			kset->base.transceiver = XCVR_INTERNAL;
+		}  else if (bp->phy_interface == PHY_INTERFACE_MODE_RGMII) {
+			supported = SUPPORTED_1000baseT_Full | SUPPORTED_100baseT_Full
+				| SUPPORTED_10baseT_Full | SUPPORTED_TP;
+			advertising = ADVERTISED_1000baseT_Full | ADVERTISED_100baseT_Full
+				| ADVERTISED_10baseT_Full | ADVERTISED_TP;
+		} else if (bp->phy_interface == PHY_INTERFACE_MODE_RMII) {
+			supported = SUPPORTED_100baseT_Full
+				| SUPPORTED_10baseT_Full | SUPPORTED_TP;
+			advertising = ADVERTISED_100baseT_Full
+				| ADVERTISED_10baseT_Full | ADVERTISED_TP;
+		}
+
+		ethtool_convert_legacy_u32_to_link_mode(kset->link_modes.supported,
+							supported);
+		ethtool_convert_legacy_u32_to_link_mode(kset->link_modes.advertising,
+							advertising);
+		kset->base.speed = bp->speed;
+		kset->base.duplex = bp->duplex;
+	} else {
+		phy_ethtool_get_link_ksettings(ndev, kset);
+	}
+
+	return ret;
+}
+
+static int macb_set_link_ksettings(struct net_device *ndev,
+				   const struct ethtool_link_ksettings *kset)
+{
+	int ret = 0;
+
+	if (!ndev->phydev) {
+		netdev_err(ndev, "fixed link interface not supported set link\n");
+		ret = -EOPNOTSUPP;
+	} else {
+		phy_ethtool_set_link_ksettings(ndev, kset);
+	}
+
+	return ret;
+}
+
 static const struct ethtool_ops macb_ethtool_ops = {
 	.get_regs_len		= macb_get_regs_len,
 	.get_regs		= macb_get_regs,
@@ -3430,8 +3637,8 @@ static const struct ethtool_ops gem_ethtool_ops = {
 	.get_ethtool_stats	= gem_get_ethtool_stats,
 	.get_strings		= gem_get_ethtool_strings,
 	.get_sset_count		= gem_get_sset_count,
-	.get_link_ksettings     = phy_ethtool_get_link_ksettings,
-	.set_link_ksettings     = phy_ethtool_set_link_ksettings,
+	.get_link_ksettings     = macb_get_link_ksettings,
+	.set_link_ksettings     = macb_set_link_ksettings,
 	.get_ringparam		= macb_get_ringparam,
 	.set_ringparam		= macb_set_ringparam,
 	.get_rxnfc			= gem_get_rxnfc,
@@ -4254,17 +4461,30 @@ static const struct macb_config zynq_config = {
 	.init = macb_init,
 };
 
-static const struct macb_config phytium_pe220x_config = {
+static const struct macb_config phytium_gem1p0_config = {
 	.caps = MACB_CAPS_GIGABIT_MODE_AVAILABLE |
 		MACB_CAPS_JUMBO |
 		MACB_CAPS_GEM_HAS_PTP |
 		MACB_CAPS_BD_RD_PREFETCH |
-		MACB_CAPS_SEL_CLK_HW,
+		MACB_CAPS_SEL_CLK,
 	.dma_burst_length = 16,
 	.clk_init = macb_clk_init,
 	.init = macb_init,
 	.jumbo_max_len = 16360,
-	.sel_clk_hw = phytium_pe220x_sel_clk,
+	.sel_clk_hw = phytium_gem1p0_sel_clk,
+};
+
+static const struct macb_config phytium_gem2p0_config = {
+	.caps = MACB_CAPS_GIGABIT_MODE_AVAILABLE |
+		MACB_CAPS_JUMBO |
+		MACB_CAPS_GEM_HAS_PTP |
+		MACB_CAPS_BD_RD_PREFETCH |
+		MACB_CAPS_SEL_CLK,
+	.dma_burst_length = 16,
+	.clk_init = macb_clk_init,
+	.init = macb_init,
+	.jumbo_max_len = 10240,
+	.sel_clk_hw = phytium_gem2p0_sel_clk,
 };
 
 static const struct of_device_id macb_dt_ids[] = {
@@ -4282,7 +4502,9 @@ static const struct of_device_id macb_dt_ids[] = {
 	{ .compatible = "cdns,emac", .data = &emac_config },
 	{ .compatible = "cdns,zynqmp-gem", .data = &zynqmp_config},
 	{ .compatible = "cdns,zynq-gem", .data = &zynq_config },
-	{ .compatible = "cdns,phytium-gem", .data = &phytium_pe220x_config },
+	{ .compatible = "cdns,phytium-gem", .data = &phytium_gem1p0_config }, /* old version */
+	{ .compatible = "cdns,phytium-gem-1.0", .data = &phytium_gem1p0_config },
+	{ .compatible = "cdns,phytium-gem-2.0", .data = &phytium_gem2p0_config },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, macb_dt_ids);
@@ -4290,7 +4512,7 @@ MODULE_DEVICE_TABLE(of, macb_dt_ids);
 
 #ifdef CONFIG_ACPI
 static const struct acpi_device_id macb_acpi_ids[] = {
-	{ .id = "PHYT0036", .driver_data = (kernel_ulong_t)&phytium_pe220x_config },
+	{ .id = "PHYT0036", .driver_data = (kernel_ulong_t)&phytium_gem1p0_config },
 	{ }
 };
 
@@ -4421,6 +4643,7 @@ static int macb_probe(struct platform_device *pdev)
 	bp->tsu_clk = tsu_clk;
 	if (macb_config)
 		bp->jumbo_max_len = macb_config->jumbo_max_len;
+
 	if (macb_config)
 		bp->sel_clk_hw = macb_config->sel_clk_hw;
 
