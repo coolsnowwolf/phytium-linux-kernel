@@ -37,6 +37,8 @@
 #include <linux/delay.h>
 #include "phytium-mci.h"
 
+#define PHYTIUM_MMC_DRIVER_VERSION "1.0.0"
+
 static const u32 cmd_ints_mask = MCI_INT_MASK_RE | MCI_INT_MASK_CMD | MCI_INT_MASK_RCRC |
 				 MCI_INT_MASK_RTO | MCI_INT_MASK_HTO | MCI_RAW_INTS_HLE;
 
@@ -150,10 +152,17 @@ static void phytium_mci_send_cmd(struct phytium_mci_host *host, u32 cmd, u32 arg
 
 static void phytium_mci_update_cmd11(struct phytium_mci_host *host, u32 cmd)
 {
+	int rc;
+	u32 data;
+
 	writel(MCI_CMD_START | cmd, host->base + MCI_CMD);
 
-	while (readl(host->base + MCI_CMD) & MCI_CMD_START)
-		cpu_relax();
+	rc = readl_relaxed_poll_timeout(host->base + MCI_CMD,
+					 data,
+					 !(data & MCI_CMD_START),
+					 0, 100 * 1000);
+	if (rc == -ETIMEDOUT)
+		pr_debug("%s %d, timeout mci_cmd: 0x%08x\n", __func__, __LINE__, data);
 }
 
 static void phytium_mci_set_clk(struct phytium_mci_host *host, struct mmc_ios *ios)
@@ -195,16 +204,35 @@ static void phytium_mci_set_clk(struct phytium_mci_host *host, struct mmc_ios *i
 		clk_rate = host->clk_rate;
 		first_uhs_div = 1 + ((tmp_ext_reg >> 8)&0xFF);
 		div = clk_rate / (2 * first_uhs_div * ios->clock);
-		if (div > 2) {
-			sample = div / 2 + 1;
-			drv = sample - 1;
-			writel((sample << 16) | (drv << 8) | (div & 0xff),
-			       host->base + MCI_CLKDIV);
-		} else if (div == 2) {
-			drv = 0;
-			sample = 1;
-			writel((drv << 8) | (sample << 16) | (div & 0xff),
-			       host->base + MCI_CLKDIV);
+
+		if (host->clk_smpl_drv_25m >= 0
+			&& ios->clock == 25000000 && host->clk_set) {
+			writel((host->clk_smpl_drv_25m << 8) | (div & 0xff),
+					host->base + MCI_CLKDIV);
+		} else if (host->clk_smpl_drv_50m >= 0
+			&& ios->clock == 50000000 && host->clk_set){
+			writel((host->clk_smpl_drv_50m << 8) | (div & 0xff),
+					host->base + MCI_CLKDIV);
+		} else if (host->clk_smpl_drv_66m >= 0
+			&& ios->clock == 66000000 && host->clk_set){
+			writel((host->clk_smpl_drv_66m << 8) | (div & 0xff),
+					host->base + MCI_CLKDIV);
+		} else if (host->clk_smpl_drv_100m >= 0
+			&& ios->clock == 100000000 && host->clk_set){
+			writel((host->clk_smpl_drv_100m << 8) | (div & 0xff),
+					host->base + MCI_CLKDIV);
+		} else {
+			if (div > 2) {
+				sample = div / 2 + 1;
+				drv = sample - 1;
+				writel((sample << 16) | (drv << 8) | (div & 0xff),
+						host->base + MCI_CLKDIV);
+			} else if (div == 2) {
+				drv = 0;
+				sample = 1;
+				writel((drv << 8) | (sample << 16) | (div & 0xff),
+						host->base + MCI_CLKDIV);
+			}
 		}
 
 		dev_dbg(host->dev, "UHS_REG_EXT ext: %x, CLKDIV: %x\n",
@@ -292,6 +320,9 @@ u32 phytium_mci_cmd_prepare_raw_cmd(struct phytium_mci_host *host,
 		if (data->flags & MMC_DATA_WRITE)
 			rawcmd |= (0x1 << 10);
 	}
+
+	if (host->use_hold)
+		rawcmd |= (0x1 << 29);
 
 	return (rawcmd | (0x1 << 31));
 }
@@ -848,6 +879,13 @@ static void phytium_mci_ops_request(struct mmc_host *mmc, struct mmc_request *mr
 	if (rc == -ETIMEDOUT)
 		pr_debug("%s %d, timeout mci_status: 0x%08x\n", __func__, __LINE__, data);
 
+	rc = readl_relaxed_poll_timeout(host->base + MCI_CMD,
+					 data,
+					 !(data & MCI_CMD_START),
+					 0, 500 * 1000);
+	if (rc == -ETIMEDOUT)
+		pr_debug("%s %d, timeout mci_cmd.start_cmd bit clear: 0x%08x\n", __func__, __LINE__, data);
+
 	dev_dbg(host->dev, "%s %d: cmd:%d arg:0x%x\n", __func__, __LINE__,
 		mrq->cmd->opcode, mrq->cmd->arg);
 
@@ -1198,12 +1236,12 @@ static irqreturn_t phytium_mci_irq(int irq, void *dev_id)
 		goto irq_out;
 	}
 
-	if ((events & MCI_MASKED_INTS_DTO) && (events & MCI_MASKED_INTS_CMD)) {
+	if (cmd && (events & MCI_MASKED_INTS_DTO) && (events & MCI_MASKED_INTS_CMD)) {
 		phytium_mci_cmd_done(host, events, mrq, cmd);
 		phytium_mci_data_xfer_done(host, (events & data_ints_mask) |
 					    (dmac_events & dmac_ints_mask), mrq, data);
-	} else if (events & MCI_MASKED_INTS_CMD ||
-		  ((events & MCI_INT_MASK_HTO) && (cmd->opcode == SD_SWITCH_VOLTAGE))) {
+	} else if (cmd && (events & MCI_MASKED_INTS_CMD ||
+		  ((events & MCI_INT_MASK_HTO) && (cmd->opcode == SD_SWITCH_VOLTAGE)))) {
 		phytium_mci_cmd_done(host, events, mrq, cmd);
 	} else if (events & MCI_MASKED_INTS_DTO) {
 		phytium_mci_data_xfer_done(host, (events & data_ints_mask) |
@@ -1555,3 +1593,4 @@ EXPORT_SYMBOL(phytium_mci_common_probe);
 MODULE_DESCRIPTION("Phytium Multimedia Card Interface driver");
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Cheng Quan <chengquan@phytium.com.cn>");
+MODULE_VERSION(PHYTIUM_MMC_DRIVER_VERSION);

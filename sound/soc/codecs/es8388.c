@@ -28,6 +28,8 @@
 #include <linux/i2c.h>
 #include <linux/regmap.h>
 
+#define ES8388_V1_VERSION "1.0.0"
+
 static const unsigned int rates_12288[] = {
 	8000, 12000, 16000, 24000, 32000, 48000, 96000,
 };
@@ -424,11 +426,16 @@ static const struct snd_soc_dapm_route es8388_dapm_routes[] = {
 	{ "ROUT2", NULL, "Right Out 2" },
 };
 
-static int es8388_mute(struct snd_soc_dai *dai, int mute)
+static int es8388_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
-	return snd_soc_component_update_bits(dai->component, ES8388_DACCONTROL3,
-			ES8388_DACCONTROL3_DACMUTE,
-			mute ? ES8388_DACCONTROL3_DACMUTE : 0);
+	if (direction)
+		return snd_soc_component_update_bits(dai->component, ES8388_ADCCONTROL7,
+				ES8388_ADCCONTROL7_ADC_MUTE,
+				mute ? ES8388_ADCCONTROL7_ADC_MUTE : 0);
+	else
+		return snd_soc_component_update_bits(dai->component, ES8388_DACCONTROL3,
+				ES8388_DACCONTROL3_DACMUTE,
+				mute ? ES8388_DACCONTROL3_DACMUTE : 0);
 }
 
 static int es8388_startup(struct snd_pcm_substream *substream,
@@ -667,7 +674,7 @@ static int es8388_set_bias_level(struct snd_soc_component *component,
 static const struct snd_soc_dai_ops es8388_dai_ops = {
 	.startup	= es8388_startup,
 	.hw_params	= es8388_hw_params,
-	.digital_mute	= es8388_mute,
+	.mute_stream	= es8388_mute,
 	.set_sysclk	= es8388_set_sysclk,
 	.set_fmt	= es8388_set_dai_fmt,
 };
@@ -817,3 +824,4 @@ module_i2c_driver(es8388_i2c_driver);
 MODULE_DESCRIPTION("ASoC ES8388 driver");
 MODULE_AUTHOR("Yiqun Zhang <zhangyiqun@phytium.com.cn>");
 MODULE_LICENSE("GPL");
+MODULE_VERSION(ES8388_V1_VERSION);

@@ -109,6 +109,7 @@ static int phytium_can_plat_probe(struct platform_device *pdev)
 			goto fail;
 		}
 		cdev->can.clock.freq = clk_get_rate(cdev->clk);
+		clk_prepare_enable(cdev->clk);
 
 		of_id = of_match_device(phytium_can_of_ids, &pdev->dev);
 		if (of_id && of_id->data)
@@ -145,15 +146,10 @@ static int phytium_can_plat_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, cdev->net);
 
-	if (!pm_runtime_enabled(cdev->dev))
-		pm_runtime_enable(cdev->dev);
-	ret = pm_runtime_get_sync(cdev->dev);
-	if (ret < 0) {
-		netdev_err(cdev->net, "%s: pm_runtime_get failed(%d)\n",
-			   __func__, ret);
-		goto out_runtime_disable;
-	}
-
+	pm_runtime_get_noresume(cdev->dev);
+	pm_runtime_set_active(cdev->dev);
+	pm_runtime_enable(cdev->dev);
+	/*This functiong call the pm_runtime_put_sync*/
 	ret = phytium_can_register(cdev);
 	if (ret)
 		goto out_runtime_disable;
@@ -183,7 +179,7 @@ static int phytium_can_plat_remove(struct platform_device *pdev)
 	struct phytium_can_dev *cdev = netdev_priv(dev);
 
 	phytium_can_unregister(cdev);
-
+	pm_runtime_disable(cdev->dev);
 	phytium_can_free_dev(cdev->net);
 
 	return 0;
@@ -229,3 +225,4 @@ module_platform_driver(phytium_can_plat_driver);
 MODULE_AUTHOR("Cheng Quan <chengquan@phytium.com.cn>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Phytium CAN driver for IO Mapped controllers");
+MODULE_VERSION(CAN_PHYTIUM_DRV_VERSION);

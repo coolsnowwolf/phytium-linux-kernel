@@ -23,6 +23,10 @@
 
 #define DRV_NAME "i2c-phytium-pci"
 
+static int i2c_msi_enable;
+module_param(i2c_msi_enable, int, 0644);
+MODULE_PARM_DESC(i2c_msi_enable, "Enable I2C msi interrupt (0-disabled; 1-enabled; default-0)");
+
 enum phytium_pci_ctl_id_t {
 	octopus_i2c,
 };
@@ -153,6 +157,16 @@ static int i2c_phytium_pci_probe(struct pci_dev *pdev,
 		goto out;
 	}
 
+	if (i2c_msi_enable) {
+		pci_set_master(pdev);
+
+		ret = pci_enable_msi(pdev);
+		if (ret) {
+			dev_dbg(&pdev->dev, "Error enabling MSI. ret = %d\n", ret);
+			goto out;
+		}
+	}
+
 	dev->controller = controller;
 	dev->get_clk_rate_khz = i2c_phytium_get_clk_rate_khz;
 	dev->base = pcim_iomap_table(pdev)[0];
@@ -234,4 +248,5 @@ module_pci_driver(phytium_i2c_driver);
 MODULE_ALIAS("i2c-phytium-pci");
 MODULE_AUTHOR("Cheng Quan <chengquan@phytium.com.cn>");
 MODULE_DESCRIPTION("Phytium PCI I2C bus adapter");
+MODULE_VERSION(I2C_PHYTIUM_DRV_VERSION);
 MODULE_LICENSE("GPL");

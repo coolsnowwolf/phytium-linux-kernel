@@ -26,10 +26,12 @@
 #include <linux/timecounter.h>
 #include <sound/core.h>
 #include <sound/initval.h>
+#include <sound/jack.h>
 #include <linux/pci.h>
 #include <linux/acpi.h>
 #include "local.h"
 
+#define PHYTIUM_I2S_V1_VERSION "1.0.0"
 #define NUM_CAPTURE    1
 #define NUM_PLAYBACK   1
 
@@ -46,9 +48,23 @@
 #define EIGHT_CHANNEL_SUPPORT  8       /* up to 7.1 */
 
 struct pdata_px210_mfd {
-	struct device		*dev;
+	struct device *dev;
 	char *name;
 	int clk_base;
+};
+
+static struct snd_soc_jack hs_jack;
+
+/* Headset jack detection DAPM pins */
+static struct snd_soc_jack_pin hs_jack_pins[] = {
+	{
+		.pin	= "FrontIn",
+		.mask	= SND_JACK_MICROPHONE,
+	},
+	{
+		.pin	= "Front",
+		.mask	= SND_JACK_HEADPHONE,
+	},
 };
 
 static inline void i2s_write_reg(void __iomem *io_base, int reg, u32 val)
@@ -157,6 +173,72 @@ irqreturn_t azx_i2s_interrupt(int irq, void *dev_id)
 	return IRQ_RETVAL(handled);
 }
 
+int azx_i2s_enable_gpio(struct i2s_phytium *i2s)
+{
+	u32 val;
+
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_SWPORTA_DDR,
+			(I2S_GPIO_INPUT(0) | I2S_GPIO_OUTPUT(1)));
+	val = i2s_read_reg(i2s->regs_gpio, I2S_GPIO_SWPORTA_DDR);
+	if (val != (I2S_GPIO_INPUT(0) | I2S_GPIO_OUTPUT(1)))
+		goto enable_err;
+
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_INTMASK, !I2S_GPIO(0));
+	val = i2s_read_reg(i2s->regs_gpio, I2S_GPIO_INTMASK);
+	if (val != !I2S_GPIO(0))
+		goto enable_err;
+
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_INTTYPE_LEVEL, I2S_GPIO_EDGE(0));
+	val = i2s_read_reg(i2s->regs_gpio, I2S_GPIO_INTTYPE_LEVEL);
+	if (val != I2S_GPIO_EDGE(0))
+		goto enable_err;
+
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_INT_POLARITY, I2S_GPIO_DOWN(0));
+	val = i2s_read_reg(i2s->regs_gpio, I2S_GPIO_INT_POLARITY);
+	if (val != I2S_GPIO_DOWN(0))
+		goto enable_err;
+
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_INTEN, I2S_GPIO(0));
+	val = i2s_read_reg(i2s->regs_gpio, I2S_GPIO_INTEN);
+	if (val != I2S_GPIO(0))
+		goto enable_err;
+
+	return 0;
+enable_err:
+	return -EBUSY;
+}
+
+static void i2s_gpio_jack_work(struct work_struct *work)
+{
+	struct i2s_phytium *i2s = container_of(work, struct i2s_phytium, i2s_gpio_work.work);
+	u32 val;
+
+	val = i2s_read_reg(i2s->regs_gpio, I2S_GPIO_INT_POLARITY);
+	if (val == 1) {
+		snd_soc_jack_report(&hs_jack, I2S_HEADPHONE_DISABLE, SND_JACK_HEADSET);
+		i2s_write_reg(i2s->regs_gpio, I2S_GPIO_SWPORTA_DR, I2S_HEADPHONE_REAR);
+	} else {
+		snd_soc_jack_report(&hs_jack, I2S_HEADPHONE_ENABLE, SND_JACK_HEADSET);
+		i2s_write_reg(i2s->regs_gpio, I2S_GPIO_SWPORTA_DR, I2S_HEADPHONE_FRONT);
+	}
+	val = ~val;
+	val &= 0x1;
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_INT_POLARITY, val);
+}
+
+irqreturn_t azx_i2s_gpio_interrupt(int irq, void *dev_id)
+{
+	struct azx *chip = dev_id;
+	struct i2s_phytium *i2s = container_of(chip, struct i2s_phytium, chip);
+	bool handled = true;
+
+	queue_delayed_work(system_power_efficient_wq, &i2s->i2s_gpio_work,
+			      msecs_to_jiffies(100));
+
+	i2s_write_reg(i2s->regs_gpio, I2S_GPIO_PORTA_EOI, I2S_GPIO(0));
+	return IRQ_RETVAL(handled);
+}
+
 static int azx_acquire_irq(struct azx *chip, int do_disconnect)
 {
 	struct i2sc_bus *bus = azx_bus(chip);
@@ -169,6 +251,22 @@ static int azx_acquire_irq(struct azx *chip, int do_disconnect)
 	if (err < 0) {
 		dev_err(i2s->dev, "failed to request irq\n");
 		return err;
+	}
+
+	if (i2s->detect) {
+		err = azx_i2s_enable_gpio(i2s);
+		if (err < 0) {
+			dev_err(i2s->dev, "failed to enable gpio irq\n");
+			return err;
+		}
+
+		err = devm_request_irq(i2s->dev, i2s->gpio_irq_id, azx_i2s_gpio_interrupt,
+					IRQF_SHARED,
+					"phytium i2s gpio", chip);
+		if (err < 0) {
+			dev_err(i2s->dev, "failed to request gpio irq\n");
+			return err;
+		}
 	}
 
 	bus->irq = i2s->irq_id;
@@ -276,6 +374,7 @@ static int phytium_i2s_hw_params(struct snd_pcm_substream *substream,
 		i2s_write_reg(dev->regs, CLK_CFG0, cfg);
 		i2s_write_reg(dev->regs, CLK_CFG1, 0xf);
 	}
+	dev->cfg = cfg;
 	return 0;
 }
 
@@ -370,12 +469,34 @@ static int phytium_i2s_resume(struct snd_soc_dai *dai)
 		phytium_i2s_config(dev, SNDRV_PCM_STREAM_PLAYBACK);
 	if (dai->capture_active)
 		phytium_i2s_config(dev, SNDRV_PCM_STREAM_CAPTURE);
+
+	i2s_write_reg(dev->regs, CLK_CFG0, dev->cfg);
+	i2s_write_reg(dev->regs, CLK_CFG1, 0xf);
+
+	if (dev->detect)
+		azx_i2s_enable_gpio(dev);
+
 	return 0;
 }
 #else
 #define phytium_i2s_suspend NULL
 #define phytium_i2s_resume  NULL
 #endif
+
+static int phytium_i2s_component_probe(struct snd_soc_component *component)
+{
+	struct snd_soc_card *card = component->card;
+	int ret;
+
+	ret = snd_soc_card_jack_new(card, "Headset Jack", SND_JACK_HEADSET,
+			    &hs_jack, hs_jack_pins,
+			    ARRAY_SIZE(hs_jack_pins));
+	if (ret < 0) {
+		dev_err(component->dev, "Cannot create jack\n");
+		return ret;
+	}
+	return 0;
+}
 
 static struct snd_soc_dai_driver phytium_i2s_dai = {
 	.playback = {
@@ -544,6 +665,25 @@ static int phytium_pcm_hw_params(struct snd_pcm_substream *substream,
 	azx_dev->core.period_bytes = 0;
 	azx_dev->core.format_val = 0;
 
+	switch (params_format(hw_params)) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		azx_dev->core.format_val = 2;
+		break;
+
+	case SNDRV_PCM_FORMAT_S24_LE:
+		azx_dev->core.format_val = 0;
+		break;
+
+	case SNDRV_PCM_FORMAT_S32_LE:
+		azx_dev->core.format_val = 0;
+		break;
+
+	default:
+		dev_err(dev->dev, "phytium-i2s: unsupported PCM fmt");
+		return -EINVAL;
+	}
+
+
 	ret = chip->ops->substream_alloc_pages(chip, substream,
 					  params_buffer_bytes(hw_params));
 
@@ -677,12 +817,10 @@ int snd_i2s_stream_set_params(struct i2s_stream *azx_dev,
 	period_bytes = snd_pcm_lib_period_bytes(substream);
 	if (bufsize != azx_dev->bufsize ||
 	    period_bytes != azx_dev->period_bytes ||
-	    format_val != azx_dev->format_val ||
 	    runtime->no_period_wakeup != azx_dev->no_period_wakeup) {
 
 		azx_dev->bufsize = bufsize;
 		azx_dev->period_bytes = period_bytes;
-		azx_dev->format_val = format_val;
 		azx_dev->no_period_wakeup = runtime->no_period_wakeup;
 		err = snd_i2s_stream_setup_periods(azx_dev);
 		if (err < 0)
@@ -701,31 +839,31 @@ int snd_i2s_stream_setup(struct i2s_stream *azx_dev, int pcie, u32 paddr)
 	else
 		runtime = NULL;
 
-	i2s_write_reg(azx_dev->sd_addr, DMA_CHAL_CONFG0, 0x8180);
+	i2s_write_reg(azx_dev->sd_addr, DMA_CHAL_CONFG0, 0x8081);
 	i2s_write_reg(azx_dev->sd_addr, DMA_MASK_INT, 0x80000003);
 
 	if (azx_dev->direction == SNDRV_PCM_STREAM_PLAYBACK) {
-		i2s_write_reg(azx_dev->sd_addr, DMA_BDLPL(0), (u32)azx_dev->bdl.addr);
-		i2s_write_reg(azx_dev->sd_addr, DMA_BDLPU(0), upper_32_bits(azx_dev->bdl.addr));
-		if (pcie)
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(0), 0x1c8);
-		else
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(0), paddr + 0x1c8);
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CBL(0), azx_dev->bufsize);
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_LVI(0), azx_dev->frags - 1);
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DSIZE(0), 0x2);//0x2
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DLENTH(0), 0x0);//0x0
-	} else {
 		i2s_write_reg(azx_dev->sd_addr, DMA_BDLPL(1), (u32)azx_dev->bdl.addr);
 		i2s_write_reg(azx_dev->sd_addr, DMA_BDLPU(1), upper_32_bits(azx_dev->bdl.addr));
 		if (pcie)
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(1), 0x1c0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(1), 0x1c8);
 		else
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(1), paddr + 0x1c0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(1), paddr + 0x1c8);
 		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CBL(1), azx_dev->bufsize);
 		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_LVI(1), azx_dev->frags - 1);
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DSIZE(1), 0x8);//0x8
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DLENTH(1), 0x0);
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DSIZE(1), azx_dev->format_val);//0x2
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DLENTH(1), 0x0);//0x0
+	} else {
+		i2s_write_reg(azx_dev->sd_addr, DMA_BDLPL(0), (u32)azx_dev->bdl.addr);
+		i2s_write_reg(azx_dev->sd_addr, DMA_BDLPU(0), upper_32_bits(azx_dev->bdl.addr));
+		if (pcie)
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(0), 0x1c0);
+		else
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DEV_ADDR(0), paddr + 0x1c0);
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CBL(0), azx_dev->bufsize);
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_LVI(0), azx_dev->frags - 1);
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DSIZE(0), azx_dev->format_val << 2);//0x8
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_DLENTH(0), 0x0);
 	}
 
 	if (runtime && runtime->period_size > 64)
@@ -781,9 +919,9 @@ static int phytium_pcm_prepare(struct snd_pcm_substream *substream)
 void snd_i2s_stream_clear(struct i2s_stream *azx_dev)
 {
 	if (azx_dev->direction == SNDRV_PCM_STREAM_PLAYBACK)
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0x0);
-	else
 		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(1), 0x0);
+	else
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0x0);
 
 	azx_dev->running = false;
 }
@@ -796,9 +934,9 @@ void snd_i2s_stream_stop(struct i2s_stream *azx_dev)
 void snd_i2s_stream_start(struct i2s_stream *azx_dev, bool fresh_start)
 {
 	if (azx_dev->direction == SNDRV_PCM_STREAM_PLAYBACK)
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0x1);
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(1), 0x1);
 	else
-		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(1), 0x5);
+		i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0x5);
 
 	azx_dev->running = true;
 }
@@ -873,19 +1011,6 @@ void snd_i2s_stream_cleanup(struct i2s_stream *azx_dev)
 	if (azx_dev->sd_addr) {
 		if (azx_dev->direction == SNDRV_PCM_STREAM_PLAYBACK) {
 			mask = i2s_read_reg(azx_dev->sd_addr, DMA_MASK_INT);
-			mask &= ~BIT(0);
-			i2s_write_reg(azx_dev->sd_addr, DMA_MASK_INT, mask);
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0);
-			while (cnt--) {
-				if (i2s_read_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0)) == 0)
-					break;
-			}
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 2);
-			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0);
-			i2s_write_reg(azx_dev->sd_addr, DMA_BDLPL(0), 0);
-			i2s_write_reg(azx_dev->sd_addr, DMA_BDLPU(0), 0);
-		} else {
-			mask = i2s_read_reg(azx_dev->sd_addr, DMA_MASK_INT);
 			mask &= ~BIT(1);
 			i2s_write_reg(azx_dev->sd_addr, DMA_MASK_INT, mask);
 			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(1), 0);
@@ -897,6 +1022,21 @@ void snd_i2s_stream_cleanup(struct i2s_stream *azx_dev)
 			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(1), 0);
 			i2s_write_reg(azx_dev->sd_addr, DMA_BDLPL(1), 0);
 			i2s_write_reg(azx_dev->sd_addr, DMA_BDLPU(1), 0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_STS, azx_dev->sd_int_sta_mask);
+		} else {
+			mask = i2s_read_reg(azx_dev->sd_addr, DMA_MASK_INT);
+			mask &= ~BIT(0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_MASK_INT, mask);
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0);
+			while (cnt--) {
+				if (i2s_read_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0)) == 0)
+					break;
+			}
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 2);
+			i2s_write_reg(azx_dev->sd_addr, DMA_CHALX_CTL(0), 0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_BDLPL(0), 0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_BDLPU(0), 0);
+			i2s_write_reg(azx_dev->sd_addr, DMA_STS, azx_dev->sd_int_sta_mask);
 		}
 	}
 }
@@ -925,10 +1065,12 @@ static snd_pcm_uframes_t phytium_pcm_pointer(struct snd_pcm_substream *substream
 {
 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
 	struct i2s_phytium *dev = snd_soc_dai_get_drvdata(rtd->cpu_dai);
+	u32 pos = 0;
 
-	int stream = substream->stream;
-
-	u32 pos = i2s_read_reg(dev->regs_db, DMA_LPIB(stream));
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		pos = i2s_read_reg(dev->regs_db, DMA_LPIB(1));
+	else
+		pos = i2s_read_reg(dev->regs_db, DMA_LPIB(0));
 
 	return bytes_to_frames(substream->runtime, pos);
 }
@@ -948,6 +1090,7 @@ static const struct snd_soc_component_driver phytium_i2s_component = {
 	.pcm_new = phytium_pcm_new,
 	.pcm_free = phytium_pcm_free,
 	.ops = &phytium_pcm_ops,
+	.probe = phytium_i2s_component_probe,
 };
 
 /* Maximum bit resolution of a channel - not uniformly spaced */
@@ -1094,9 +1237,9 @@ void snd_i2s_stream_init(struct i2sc_bus *bus, struct i2s_stream *stream,
 	stream->sd_addr = bus->remap_addr;
 
 	if (idx == 0)
-		stream->sd_int_sta_mask = 1 << idx;
-	else
 		stream->sd_int_sta_mask = 1 << 8;
+	else
+		stream->sd_int_sta_mask = 1;
 
 	stream->index = idx;
 	stream->direction = direction;
@@ -1248,6 +1391,8 @@ static int i2s_phytium_create(struct platform_device *pdev,
 	}
 
 	INIT_WORK(&i2s->probe_work, azx_probe_work);
+	if (i2s->detect)
+		INIT_DELAYED_WORK(&i2s->i2s_gpio_work, i2s_gpio_jack_work);
 	*rchip = chip;
 	return 0;
 }
@@ -1307,16 +1452,27 @@ static int phytium_i2s_probe(struct platform_device *pdev)
 	i2s->paddr = res->start;
 	i2s->regs = devm_ioremap_resource(&pdev->dev, res);
 
+	if (IS_ERR(i2s->regs))
+		return PTR_ERR(i2s->regs);
+
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 	i2s->regs_db = devm_ioremap_resource(&pdev->dev, res);
 
-	if (IS_ERR(i2s->regs))
-		return PTR_ERR(i2s->regs);
+	if (IS_ERR(i2s->regs_db))
+		return PTR_ERR(i2s->regs_db);
 
 	i2s->irq_id = platform_get_irq(pdev, 0);
 
 	if (i2s->irq_id < 0)
 		return i2s->irq_id;
+
+	i2s->gpio_irq_id = platform_get_irq(pdev, 1);
+	i2s->detect = true;
+
+	if (i2s->gpio_irq_id < 0)
+		i2s->detect = false;
+	else
+		i2s->regs_gpio = i2s->regs + I2S_GPIO_BASE;
 
 	i2s->i2s_reg_comp1 = I2S_COMP_PARAM_1;
 	i2s->i2s_reg_comp2 = I2S_COMP_PARAM_2;
@@ -1411,3 +1567,4 @@ module_platform_driver(phytium_i2s_driver);
 MODULE_DESCRIPTION("Phytium I2S Driver");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Zhang Yiqun <zhangyiqun@phytium.com.cn>");
+MODULE_VERSION(PHYTIUM_I2S_V1_VERSION);

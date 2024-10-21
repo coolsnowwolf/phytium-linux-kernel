@@ -1196,4 +1196,4 @@ MODULE_AUTHOR("Cheng Quan <chengquan@phytium.com.cn>");
 MODULE_AUTHOR("Chen Baozi <chenbaozi@phytium.com.cn>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("CAN bus driver for Phytium CAN controller");
-
+MODULE_VERSION(CAN_PHYTIUM_DRV_VERSION);
