@@ -163,6 +163,20 @@ static int phytmac_enable_autoneg(struct phytmac *pdata, int enable)
 	return 0;
 }
 
+static int phytmac_pcs_software_reset(struct phytmac *pdata, int reset)
+{
+	u32 value = PHYTMAC_READ(pdata, PHYTMAC_PCSCTRL);
+
+	if (reset)
+		value |= PHYTMAC_BIT(PCS_RESET);
+	else
+		value &= ~PHYTMAC_BIT(PCS_RESET);
+
+	PHYTMAC_WRITE(pdata, PHYTMAC_PCSCTRL, value);
+
+	return 0;
+}
+
 static int phytmac_mac_linkup(struct phytmac *pdata, phy_interface_t interface,
 			      int speed, int duplex)
 {
@@ -170,7 +184,7 @@ static int phytmac_mac_linkup(struct phytmac *pdata, phy_interface_t interface,
 
 	config = PHYTMAC_READ(pdata, PHYTMAC_NCONFIG);
 
-	config &= ~(PHYTMAC_BIT(SPEED) | PHYTMAC_BIT(FD));
+	config &= ~(PHYTMAC_BIT(SPEED) | PHYTMAC_BIT(FD) | PHYTMAC_BIT(GM_EN));
 
 	if (speed == SPEED_100)
 		config |= PHYTMAC_BIT(SPEED);
@@ -297,8 +311,8 @@ static void phytmac_reset_hw(struct phytmac *pdata)
 		} else {
 			PHYTMAC_WRITE(pdata, PHYTMAC_IDR(q - 1), -1);
 			PHYTMAC_WRITE(pdata, PHYTMAC_ISR(q - 1), -1);
-			PHYTMAC_WRITE(pdata, PHYTMAC_TXPTR(q - 1), -1);
-			PHYTMAC_WRITE(pdata, PHYTMAC_RXPTR(q - 1), -1);
+			PHYTMAC_WRITE(pdata, PHYTMAC_TXPTR(q - 1), 1);
+			PHYTMAC_WRITE(pdata, PHYTMAC_RXPTR(q - 1), 1);
 		}
 
 		PHYTMAC_WRITE(pdata, PHYTMAC_TXPTRH(q), 0);
@@ -359,7 +373,9 @@ static int phytmac_init_hw(struct phytmac *pdata)
 		config |= PHYTMAC_BIT(PROMISC);
 	if (pdata->ndev->features & NETIF_F_RXCSUM)
 		config |= PHYTMAC_BIT(RCO_EN);
-	if (!(pdata->ndev->flags & IFF_BROADCAST))
+	if (pdata->ndev->flags & IFF_BROADCAST)
+		config &= ~PHYTMAC_BIT(NO_BCAST);
+	else
 		config |= PHYTMAC_BIT(NO_BCAST);
 	/* pause enable */
 	config |= PHYTMAC_BIT(PAUSE_EN);
@@ -399,7 +415,11 @@ static int phytmac_init_hw(struct phytmac *pdata)
 	PHYTMAC_WRITE(pdata, PHYTMAC_DCONFIG, dmaconfig);
 
 	if (pdata->capacities & PHYTMAC_CAPS_TAILPTR)
-		PHYTMAC_WRITE(pdata, PHYTMAC_TAIL_ENABLE, 0x80000001);
+		PHYTMAC_WRITE(pdata, PHYTMAC_TAIL_ENABLE, PHYTMAC_BIT(TXTAIL_ENABLE));
+
+	if (phy_interface_mode_is_8023z(pdata->phy_interface))
+		phytmac_pcs_software_reset(pdata, 1);
+
 	return 0;
 }
 
@@ -470,6 +490,15 @@ static int phytmac_set_wake(struct phytmac *pdata, int wake)
 		value |= PHYTMAC_BIT(MCAST);
 
 	PHYTMAC_WRITE(pdata, PHYTMAC_WOL, value);
+	if (wake) {
+		PHYTMAC_WRITE(pdata, PHYTMAC_IE, PHYTMAC_BIT(WOL_RECEIVE_ENABLE));
+		value = PHYTMAC_READ(pdata, PHYTMAC_NCONFIG) | PHYTMAC_BIT(IGNORE_RX_FCS);
+		PHYTMAC_WRITE(pdata, PHYTMAC_NCONFIG, value);
+	} else {
+		PHYTMAC_WRITE(pdata, PHYTMAC_ID, PHYTMAC_BIT(WOL_RECEIVE_DISABLE));
+		value = PHYTMAC_READ(pdata, PHYTMAC_NCONFIG) & ~PHYTMAC_BIT(IGNORE_RX_FCS);
+		PHYTMAC_WRITE(pdata, PHYTMAC_NCONFIG, value);
+	}
 
 	return 0;
 }
@@ -898,13 +927,21 @@ static unsigned int phytmac_rx_map_desc(struct phytmac_queue *queue,
 	return 0;
 }
 
+static unsigned int phytmac_zero_rx_desc_addr(struct phytmac_dma_desc *desc)
+{
+	desc->desc2 = 0;
+	desc->desc0 = PHYTMAC_BIT(RX_USED);
+
+	return 0;
+}
+
 static void phytmac_tx_start(struct phytmac_queue *queue)
 {
 	struct phytmac *pdata = queue->pdata;
 
 	if (pdata->capacities & PHYTMAC_CAPS_TAILPTR)
 		PHYTMAC_WRITE(pdata, PHYTMAC_TAILPTR(queue->index),
-			      BIT(31) | queue->tx_tail);
+			      PHYTMAC_BIT(TXTAIL_UPDATE) | queue->tx_tail);
 
 	if (pdata->capacities & PHYTMAC_CAPS_START)
 		PHYTMAC_WRITE(pdata, PHYTMAC_NCTRL,
@@ -931,9 +968,19 @@ static int phytmac_tx_complete(const struct phytmac_dma_desc *desc)
 	return PHYTMAC_GET_BITS(desc->desc1, TX_USED);
 }
 
-static int phytmac_rx_complete(const struct phytmac_dma_desc *desc)
+static bool phytmac_rx_complete(const struct phytmac_dma_desc *desc)
 {
-	return (desc->desc0 & PHYTMAC_BIT(RX_USED)) != 0;
+	dma_addr_t addr;
+	bool used;
+
+	used = desc->desc0 & PHYTMAC_BIT(RX_USED);
+	addr = ((u64)(desc->desc2) << 32);
+	addr |= desc->desc0 & 0xfffffff8;
+
+	if (used != 0 && addr != 0)
+		return true;
+	else
+		return false;
 }
 
 static int phytmac_rx_pkt_len(struct phytmac *pdata, const struct phytmac_dma_desc *desc)
@@ -942,16 +989,6 @@ static int phytmac_rx_pkt_len(struct phytmac *pdata, const struct phytmac_dma_de
 		return desc->desc1 & PHYTMAC_JUMBO_FRAME_MASK;
 	else
 		return desc->desc1 & PHYTMAC_FRAME_MASK;
-}
-
-static dma_addr_t phytmac_get_desc_addr(const struct phytmac_dma_desc *desc)
-{
-	dma_addr_t addr = 0;
-
-	addr = ((u64)(desc->desc2) << 32);
-
-	addr |= (desc->desc0 & 0xfffffffc);
-	return addr;
 }
 
 static bool phytmac_rx_checksum(const struct phytmac_dma_desc *desc)
@@ -992,7 +1029,7 @@ static void phytmac_clear_rx_desc(struct phytmac_queue *queue, int begin, int en
 	if (begin > end)
 		tmp = end + queue->pdata->rx_ring_size;
 
-	for (frag = begin; frag != end; frag++) {
+	for (frag = begin; frag != tmp; frag++) {
 		desc = phytmac_get_rx_desc(queue, frag);
 		desc->desc0 &= ~PHYTMAC_BIT(RX_USED);
 	}
@@ -1024,9 +1061,19 @@ static void phytmac_mac_interface_config(struct phytmac *pdata, unsigned int mod
 		    | PHYTMAC_BIT(SPEED) | PHYTMAC_BIT(FD) | PHYTMAC_BIT(GM_EN));
 	ctrl &= ~(PHYTMAC_BIT(HIGHSPEED) | PHYTMAC_BIT(2PT5G));
 
-	if (state->interface == PHY_INTERFACE_MODE_SGMII ||
-	    state->interface == PHY_INTERFACE_MODE_2500BASEX) {
+	if (state->interface == PHY_INTERFACE_MODE_SGMII) {
 		config |= PHYTMAC_BIT(SGMII_EN) | PHYTMAC_BIT(PCS_EN);
+		if (state->speed == SPEED_1000)
+			config |= PHYTMAC_BIT(GM_EN);
+		else if (state->speed == SPEED_2500) {
+			ctrl |= PHYTMAC_BIT(2PT5G);
+			config |= PHYTMAC_BIT(GM_EN);
+		}
+	} else if (state->interface == PHY_INTERFACE_MODE_1000BASEX) {
+		config |= PHYTMAC_BIT(PCS_EN) | PHYTMAC_BIT(GM_EN);
+	} else if (state->interface == PHY_INTERFACE_MODE_2500BASEX) {
+		ctrl |= PHYTMAC_BIT(2PT5G);
+		config |= PHYTMAC_BIT(PCS_EN) | PHYTMAC_BIT(GM_EN);
 	} else if (state->interface == PHY_INTERFACE_MODE_10GBASER ||
 		   state->interface == PHY_INTERFACE_MODE_USXGMII ||
 		   state->interface == PHY_INTERFACE_MODE_5GBASER) {
@@ -1054,16 +1101,24 @@ static void phytmac_mac_interface_config(struct phytmac *pdata, unsigned int mod
 	if (old_config ^ config)
 		PHYTMAC_WRITE(pdata, PHYTMAC_NCONFIG, config);
 
-	/* Disable AN for SGMII fixed link configuration, enable otherwise.*/
-	if (state->interface == PHY_INTERFACE_MODE_SGMII ||
-	    state->interface == PHY_INTERFACE_MODE_2500BASEX)
-		phytmac_enable_autoneg(pdata, mode == MLO_AN_FIXED ? 0 : 1);
+	/* Disable AN for SGMII fixed link or speed equal to 2.5G, enable otherwise.*/
+	if (state->interface == PHY_INTERFACE_MODE_SGMII) {
+		if (state->speed == SPEED_2500 || mode == MLO_AN_FIXED)
+			phytmac_enable_autoneg(pdata, 0);
+		else
+			phytmac_enable_autoneg(pdata, 1);
+								}
+	if (state->interface == PHY_INTERFACE_MODE_1000BASEX)
+		phytmac_enable_autoneg(pdata, 1);
+	if (state->interface == PHY_INTERFACE_MODE_2500BASEX)
+		phytmac_enable_autoneg(pdata, 0);
 }
 
 static unsigned int phytmac_pcs_get_link(struct phytmac *pdata,
 					 phy_interface_t interface)
 {
 	if (interface == PHY_INTERFACE_MODE_SGMII ||
+	    interface == PHY_INTERFACE_MODE_1000BASEX ||
 	    interface == PHY_INTERFACE_MODE_2500BASEX)
 		return PHYTMAC_READ_BITS(pdata, PHYTMAC_NSTATUS, PCS_LINK);
 	else if (interface == PHY_INTERFACE_MODE_USXGMII ||
@@ -1095,15 +1150,15 @@ static void phytmac_clear_tx_desc(struct phytmac_queue *queue)
 
 static void phytmac_get_hw_stats(struct phytmac *pdata)
 {
-	u32 stats[44];
+	u32 stats[45];
 	int i, j;
 	u64 val;
 	u64 *p = &pdata->stats.tx_octets;
 
-	for (i = 0 ; i < 44; i++)
+	for (i = 0 ; i < 45; i++)
 		stats[i] = PHYTMAC_READ(pdata, PHYTMAC_OCTTX + i * 4);
 
-	for (i = 0, j = 0; i < 44; i++) {
+	for (i = 0, j = 0; i < 45; i++) {
 		if (i == 0 || i == 20) {
 			val = (u64)stats[i + 1] << 32 | stats[i];
 			*p += val;
@@ -1322,7 +1377,6 @@ struct phytmac_hw_if phytmac_1p0_hw = {
 	.tx_complete = phytmac_tx_complete,
 	.rx_complete = phytmac_rx_complete,
 	.get_rx_pkt_len = phytmac_rx_pkt_len,
-	.get_desc_addr = phytmac_get_desc_addr,
 	.init_rx_map = phytmac_init_rx_map_desc,
 	.rx_map = phytmac_rx_map_desc,
 	.rx_checksum = phytmac_rx_checksum,
@@ -1331,6 +1385,7 @@ struct phytmac_hw_if phytmac_1p0_hw = {
 	.rx_pkt_end = phytmac_rx_eof,
 	.clear_rx_desc = phytmac_clear_rx_desc,
 	.clear_tx_desc = phytmac_clear_tx_desc,
+	.zero_rx_desc_addr = phytmac_zero_rx_desc_addr,
 	/* ptp */
 	.init_ts_hw = phytmac_ptp_init_hw,
 	.set_time = phytmac_set_time,

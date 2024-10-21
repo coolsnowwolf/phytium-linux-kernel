@@ -12,6 +12,7 @@
 #include "core.h"
 #include "hw-regs.h"
 
+#define PHYTIUM_OTG_V1_VERSION "1.0.1"
 #define PHYTIUM_OTG_USB_LOADED  3
 #define USB2_2_BASE_ADDRESS 0x31800000
 
@@ -21,12 +22,14 @@ static const struct of_device_id phytium_otg_of_match[] = {
 	},
 	{},
 };
+MODULE_DEVICE_TABLE(of, phytium_otg_of_match);
 
 #ifdef CONFIG_ACPI
 static const struct acpi_device_id phytium_otg_acpi_match[] = {
 	{ "PHYT0037", 0 },
 	{ }
 };
+MODULE_DEVICE_TABLE(acpi, phytium_otg_acpi_match);
 #endif
 
 static int phytium_get_dr_mode(struct phytium_cusb *config)
@@ -214,3 +217,4 @@ module_platform_driver(phytium_otg_driver);
 MODULE_AUTHOR("Chen Zhenhua <chenzhenhua@phytium.com.cn>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Phytium usb platform wrapper");
+MODULE_VERSION(PHYTIUM_OTG_V1_VERSION);

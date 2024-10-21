@@ -13,7 +13,7 @@
 
 #define PHYTMAC_DRV_NAME		"phytium-mac"
 #define PHYTMAC_DRV_DESC		"PHYTIUM Ethernet Driver"
-
+#define PHYTMAC_DRIVER_VERSION		"1.0.5"
 #define PHYTMAC_DEFAULT_MSG_ENABLE	  \
 		(NETIF_MSG_DRV		| \
 		NETIF_MSG_PROBE	| \
@@ -38,6 +38,7 @@
 #define MIN_TX_RING_SIZE		64
 #define MIN_RX_RING_SIZE		64
 #define DEFAULT_TX_DESC_MIN_FREE	64
+
 #define MEMORY_SIZE			4096
 #define MHU_SIZE			0x20
 
@@ -112,8 +113,7 @@
 #define PHYTMAC_INT_RX_COMPLETE		0x4
 #define PHYTMAC_INT_RX_OVERRUN		0x8
 #define PHYTMAC_INT_RX_DESC_FULL	0x10
-#define PHYTMAC_RX_INT_FLAGS	(PHYTMAC_INT_RX_COMPLETE	\
-				| PHYTMAC_INT_RX_OVERRUN)
+#define PHYTMAC_RX_INT_FLAGS	(PHYTMAC_INT_RX_COMPLETE)
 #define PHYTMAC_TX_INT_FLAGS	(PHYTMAC_INT_TX_COMPLETE	\
 				| PHYTMAC_INT_TX_ERR)
 
@@ -307,6 +307,13 @@ struct phytmac_tx_ts {
 	u32	ts_2;
 };
 
+struct phytmac_rx_buffer {
+	dma_addr_t addr;
+	struct page *page;
+	__u16 page_offset;
+	__u16 pagecnt_bias;
+};
+
 struct phytmac_queue {
 	struct phytmac				*pdata;
 	int					irq;
@@ -328,8 +335,9 @@ struct phytmac_queue {
 	dma_addr_t				rx_ring_addr;
 	unsigned int				rx_head;
 	unsigned int				rx_tail;
+	unsigned int				rx_next_to_alloc;
 	struct phytmac_dma_desc			*rx_ring;
-	struct sk_buff				**rx_skb;
+	struct phytmac_rx_buffer		*rx_buffer_info;
 	struct napi_struct			rx_napi;
 	struct phytmac_queue_stats		stats;
 
@@ -494,18 +502,18 @@ struct phytmac_hw_if {
 	unsigned int (*tx_map)(struct phytmac_queue *pdata, u32 tx_tail,
 			       struct packet_info *packet);
 	void (*init_rx_map)(struct phytmac_queue *queue, u32 index);
-	unsigned int (*rx_map)(struct phytmac_queue *pdata, u32 index, dma_addr_t addr);
+	unsigned int (*rx_map)(struct phytmac_queue *queue, u32 index, dma_addr_t addr);
 	void (*transmit)(struct phytmac_queue *queue);
 	void (*restart)(struct phytmac *pdata);
 	int (*tx_complete)(const struct phytmac_dma_desc *desc);
-	int (*rx_complete)(const struct phytmac_dma_desc *desc);
+	bool (*rx_complete)(const struct phytmac_dma_desc *desc);
 	int (*get_rx_pkt_len)(struct phytmac *pdata, const struct phytmac_dma_desc *desc);
-	dma_addr_t (*get_desc_addr)(const struct phytmac_dma_desc *desc);
 	bool (*rx_checksum)(const struct phytmac_dma_desc *desc);
 	void (*set_desc_rxused)(struct phytmac_dma_desc *desc);
 	bool (*rx_single_buffer)(const struct phytmac_dma_desc *desc);
 	bool (*rx_pkt_start)(const struct phytmac_dma_desc *desc);
 	bool (*rx_pkt_end)(const struct phytmac_dma_desc *desc);
+	unsigned int (*zero_rx_desc_addr)(struct phytmac_dma_desc *desc);
 	void (*clear_rx_desc)(struct phytmac_queue *queue, int begin, int end);
 	void (*clear_tx_desc)(struct phytmac_queue *queue);
 	/* ptp */
@@ -569,6 +577,19 @@ struct phytmac_hw_if {
 #define PHYTMAC_READ_DATA0(pdata)	PHYTMAC_MHU_READ(pdata, PHYTMAC_MHU_CPP_DATA0)
 #define PHYTMAC_TIMEOUT	1000000000 /* in usecs */
 
+#define PHYTMAC_GFP_FLAGS \
+	(GFP_ATOMIC | __GFP_NOWARN | GFP_DMA | __GFP_DMA32)
+#define PHYTMAC_RX_DMA_ATTR \
+	(DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
+#define PHYTMAC_SKB_PAD		(NET_SKB_PAD)
+
+#define PHYTMAC_RXBUFFER_2048	2048
+#define PHYTMAC_MAX_FRAME_BUILD_SKB \
+	(SKB_WITH_OVERHEAD(PHYTMAC_RXBUFFER_2048) - PHYTMAC_SKB_PAD)
+
+#define PHYTMAC_RX_PAGE_ORDER	0
+#define PHYTMAC_RX_PAGE_SIZE	(PAGE_SIZE << PHYTMAC_RX_PAGE_ORDER)
+
 struct phytmac_tx_skb *phytmac_get_tx_skb(struct phytmac_queue *queue,
 					  unsigned int index);
 struct phytmac_dma_desc *phytmac_get_tx_desc(struct phytmac_queue *queue,
@@ -583,4 +604,5 @@ int phytmac_drv_resume(struct phytmac *pdata);
 struct phytmac *phytmac_alloc_pdata(struct device *dev);
 void phytmac_free_pdata(struct phytmac *pdata);
 int phytmac_reset_ringsize(struct phytmac *pdata, u32 rx_size, u32 tx_size);
+void phytmac_set_bios_wol_enable(struct phytmac *pdata, u32 wol);
 #endif

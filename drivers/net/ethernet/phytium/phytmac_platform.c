@@ -160,7 +160,7 @@ static int phytmac_plat_probe(struct platform_device *pdev)
 
 	pdata->wol = 0;
 	if (device_property_read_bool(&pdev->dev, "magic-packet"))
-		pdata->wol |= WAKE_MAGIC;
+		pdata->wol |= PHYTMAC_WAKE_MAGIC;
 
 	pdata->use_ncsi = device_property_read_bool(&pdev->dev, "use-ncsi");
 	pdata->use_mii = device_property_read_bool(&pdev->dev, "use-mii");
@@ -252,3 +252,4 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Phytium Ethernet driver");
 MODULE_AUTHOR("Wenting Song");
 MODULE_ALIAS("platform:phytmac");
+MODULE_VERSION(PHYTMAC_DRIVER_VERSION);

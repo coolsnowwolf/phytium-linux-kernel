@@ -25,6 +25,7 @@
 #define DRV_DATE	"20201220"
 #define DRV_MAJOR	1
 #define DRV_MINOR	1
+#define DC_DRIVER_VERSION "1.0.0"
 
 /* come from GPU */
 #define	DRM_FORMAT_MOD_VENDOR_PHYTIUM	0x92
@@ -54,9 +55,10 @@ enum phytium_mem_state_type {
 	PHYTIUM_MEM_STATE_TYPE_COUNT,
 };
 
-#define MEMORY_TYPE_VRAM		0x1
+#define MEMORY_TYPE_VRAM_WC		0x1
 #define MEMORY_TYPE_SYSTEM_CARVEOUT	0x2
 #define MEMORY_TYPE_SYSTEM_UNIFIED	0x4
+#define MEMORY_TYPE_VRAM_DEVICE		0x8
 
 #define IS_PLATFORM(priv, p) ((priv)->info.platform_mask & BIT(p))
 
@@ -69,6 +71,8 @@ struct phytium_device_info {
 	unsigned char num_pipes;
 	unsigned char total_pipes;
 	unsigned char edp_mask;
+	bool bmc_mode;
+	unsigned char reserve[2];
 	unsigned int crtc_clock_max;
 	unsigned int hdisplay_max;
 	unsigned int vdisplay_max;
