@@ -1258,7 +1258,7 @@ config SND_SOC_SIRF_AUDIO_CODEC
 	select REGMAP_MMIO
 
 config SND_SOC_MA1026
-	tristate "Phytium MA1026 CODEC"
+	tristate "Cubiclattice MA1026 CODEC"
 
 config SND_SOC_SPDIF
 	tristate "S/PDIF CODEC"
