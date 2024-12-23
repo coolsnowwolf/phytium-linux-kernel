@@ -97,7 +97,7 @@ static struct platform_driver pmdk_sound_driver = {
 
 module_platform_driver(pmdk_sound_driver);
 
-MODULE_AUTHOR("Zhang Yiqun <zhangyiqun@phytium.com.cn>");
+MODULE_AUTHOR("harry guo <harry@cubiclattice.com>");
 MODULE_DESCRIPTION("ALSA SoC PMDK ma1026");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(PMDK_ma1026_VERSION);
