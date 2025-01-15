@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2021-2024 Phytium Technology Co., Ltd.
+ * Copyright (c) 2021-2024 Phytium Technology Co.,Ltd.
  */
 
 #include <linux/module.h>
@@ -68,6 +68,7 @@ static int pmdk_sound_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &pmdk;
 	struct device *dev = &pdev->dev;
+
 	card->dev = dev;
 	return devm_snd_soc_register_card(&pdev->dev, card);
 }
@@ -79,7 +80,7 @@ static const struct acpi_device_id pmdk_sound_acpi_match[] = {
 MODULE_DEVICE_TABLE(acpi, pmdk_sound_acpi_match);
 
 static const struct of_device_id phytium_ma1026_of_match[] = {
-	{ .compatible = "phytium,audio-ma1026", },
+	{ .compatible = "phytium,audio-ma1026",},
 	{},
 };
 
