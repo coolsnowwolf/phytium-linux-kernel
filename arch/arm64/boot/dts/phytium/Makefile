@@ -3,7 +3,6 @@ dtb-$(CONFIG_ARCH_PHYTIUM) += e2000d-demo-board.dtb
 dtb-$(CONFIG_ARCH_PHYTIUM) += e2000s-demo-board.dtb
 dtb-$(CONFIG_ARCH_PHYTIUM) += e2000q-miniitx-board.dtb
 dtb-$(CONFIG_ARCH_PHYTIUM) += e2000d-miniitx-board.dtb
-dtb-$(CONFIG_ARCH_PHYTIUM) += e2000d-miniitx-board-ma1026.dtb
 dtb-$(CONFIG_ARCH_PHYTIUM) += e2000q-vpx-board.dtb
 dtb-$(CONFIG_ARCH_PHYTIUM) += e2000q-edu-board.dtb
 dtb-$(CONFIG_ARCH_PHYTIUM) += e2000q-come-board.dtb
