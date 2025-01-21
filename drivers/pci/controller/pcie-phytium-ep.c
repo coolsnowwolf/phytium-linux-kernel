@@ -25,6 +25,8 @@
 #include "pcie-phytium-ep.h"
 #include "pcie-phytium-register.h"
 
+#define PHYTIUM_PCIE_EP_DRIVER_VERSION		"1.1.2"
+
 #define PHYTIUM_PCIE_EP_IRQ_PCI_ADDR_NONE	0x0
 #define PHYTIUM_PCIE_EP_IRQ_PCI_ADDR_LEGACY	0x1
 
@@ -329,6 +331,18 @@ static int phytium_pcie_ep_start(struct pci_epc *epc)
 	return 0;
 }
 
+static const struct pci_epc_features phytium_pcie_epc_features = {
+	.linkup_notifier = false,
+	.msi_capable = true,
+	.msix_capable = false,
+};
+
+static const struct pci_epc_features*
+phytium_pcie_ep_get_features(struct pci_epc *epc, u8 func_no)
+{
+	return &phytium_pcie_epc_features;
+}
+
 static const struct pci_epc_ops phytium_pcie_epc_ops = {
 	.write_header	= phytium_pcie_ep_write_header,
 	.set_bar	= phytium_pcie_ep_set_bar,
@@ -339,14 +353,34 @@ static const struct pci_epc_ops phytium_pcie_epc_ops = {
 	.get_msi	= phytium_pcie_ep_get_msi,
 	.raise_irq	= phytium_pcie_ep_raise_irq,
 	.start		= phytium_pcie_ep_start,
+	.get_features	= phytium_pcie_ep_get_features,
 };
 
+static const struct phytium_pcie_ep_config pcie_ep_1p0_config =
+{
+	.hpb_perf_base_limit_offs = 0xA30,
+};
 
+static const struct phytium_pcie_ep_config pcie_ep_2p0_config =
+{
+	.hpb_perf_base_limit_offs = 0xA40,
+};
+
+static const struct of_device_id phytium_pcie_ep_of_match[] = {
+	{ .compatible = "phytium,pcie-ep-1.0",
+	  .data = &pcie_ep_1p0_config },
+	{ .compatible = "phytium,pcie-ep-2.0",
+	  .data = &pcie_ep_2p0_config },
+	{ },
+};
 
 static int phytium_pcie_ep_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct of_device_id *match = NULL;
 	struct phytium_pcie_ep *priv = NULL;
+	const struct phytium_pcie_ep_config *pcie_ep_config = 
+						&pcie_ep_2p0_config;
 	struct resource *res;
 	struct device_node *np = dev->of_node;
 	struct pci_epc *epc;
@@ -356,6 +390,13 @@ static int phytium_pcie_ep_probe(struct platform_device *pdev)
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+
+	match = of_match_node(phytium_pcie_ep_of_match, pdev->dev.of_node);
+	if (match && match->data) { 
+		pcie_ep_config = match->data;
+	}
+	priv->hpb_perf_base_limit_offs = 
+			pcie_ep_config->hpb_perf_base_limit_offs;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "reg");
 	priv->reg_base = devm_ioremap_resource(dev, res);
@@ -428,13 +469,13 @@ static int phytium_pcie_ep_probe(struct platform_device *pdev)
 		& C0_PREF_BASE_MASK) << C0_PREF_BASE_SHIFT;
 	value |= (((lower_32_bits(priv->mem_res->end) >> C0_PREF_VALUE_SHIFT)
 		& C0_PREF_LIMIT_MASK) << C0_PREF_LIMIT_SHIFT);
-	phytium_hpb_writel(priv, PHYTIUM_HPB_C0_PREF_BASE_LIMIT, value);
+	phytium_hpb_writel(priv, priv->hpb_perf_base_limit_offs, value);
 
 	value = ((upper_32_bits(priv->mem_res->start) >> C0_PREF_UP32_VALUE_SHIFT)
 		& C0_PREF_BASE_UP32_MASK) << C0_PREF_BASE_UP32_SHIFT;
 	value |= (((upper_32_bits(priv->mem_res->end) >> C0_PREF_UP32_VALUE_SHIFT)
 		 & C0_PREF_LIMIT_UP32_MASK) << C0_PREF_LIMIT_UP32_SHIFT);
-	phytium_hpb_writel(priv, PHYTIUM_HPB_C0_PREF_BASE_LIMIT_UP32, value);
+	phytium_hpb_writel(priv, priv->hpb_perf_base_limit_offs + 0x04, value);
 
 	dev_dbg(dev, "exit %s successful\n", __func__);
 	return 0;
@@ -455,11 +496,6 @@ static int phytium_pcie_ep_remove(struct platform_device *pdev)
 	return 0;
 }
 
-static const struct of_device_id phytium_pcie_ep_of_match[] = {
-	{ .compatible = "phytium,pd2008-pcie-ep" },
-	{ },
-};
-
 static struct platform_driver phytium_pcie_ep_driver = {
 	.driver = {
 		.name = "phytium-pcie-ep",
@@ -468,9 +504,10 @@ static struct platform_driver phytium_pcie_ep_driver = {
 	.probe = phytium_pcie_ep_probe,
 	.remove = phytium_pcie_ep_remove,
 };
-
+MODULE_DEVICE_TABLE(of, phytium_pcie_ep_of_match);
 module_platform_driver(phytium_pcie_ep_driver);
 
 MODULE_LICENSE("GPL");
+MODULE_VERSION(PHYTIUM_PCIE_EP_DRIVER_VERSION);
 MODULE_AUTHOR("Yang Xun <yangxun@phytium.com.cn>");
 MODULE_DESCRIPTION("Phytium Pcie Controller Endpoint driver");
