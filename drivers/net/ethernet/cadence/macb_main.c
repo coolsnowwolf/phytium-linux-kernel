@@ -1199,9 +1199,6 @@ static int macb_mdiobus_register(struct macb *bp)
 		return ret;
 	}
 
-	if (of_phy_is_fixed_link(np))
-		return mdiobus_register(bp->mii_bus);
-
 	/* Only create the PHY from the device tree if at least one PHY is
 	 * described. Otherwise scan the entire MDIO bus. We do this to support
 	 * old device tree that did not follow the best practices and did not
@@ -1222,7 +1219,18 @@ static int macb_mdiobus_register(struct macb *bp)
 
 static int macb_mii_init(struct macb *bp)
 {
+	struct device_node *child, *np = bp->pdev->dev.of_node;
 	int err = -ENXIO;
+
+	/* With fixed-link, we don't need to register the MDIO bus,
+	 * except if we have a child named "mdio" in the device tree.
+	 * In that case, some devices may be attached to the MACB's MDIO bus.
+	 */
+	child = of_get_child_by_name(np, "mdio");
+	if (child)
+		of_node_put(child);
+	else if (of_phy_is_fixed_link(np))
+		return macb_mii_probe(bp->dev);
 
 	/* Enable management port */
 	macb_writel(bp, NCR, MACB_BIT(MPE));
@@ -1585,7 +1593,6 @@ static void gem_rx_refill(struct macb_queue *queue)
 		/* Make hw descriptor updates visible to CPU */
 		rmb();
 
-		queue->rx_prepared_head++;
 		desc = macb_rx_desc(queue, entry);
 
 		if (!queue->rx_skbuff[entry]) {
@@ -1624,6 +1631,7 @@ static void gem_rx_refill(struct macb_queue *queue)
 			dma_wmb();
 			desc->addr &= ~MACB_BIT(RX_USED);
 		}
+		queue->rx_prepared_head++;
 	}
 
 	/* Make descriptor updates visible to hardware */
@@ -3710,17 +3718,68 @@ static int macb_set_wol(struct net_device *netdev, struct ethtool_wolinfo *wol)
 static int macb_get_link_ksettings(struct net_device *netdev,
 				   struct ethtool_link_ksettings *kset)
 {
+	int ret = 0;
 	struct macb *bp = netdev_priv(netdev);
+	u32 supported = 0;
+	u32 advertising = 0;
 
-	return phylink_ethtool_ksettings_get(bp->phylink, kset);
+	if (!phylink_expects_phy(bp->phylink)) {
+		if (bp->phy_interface == PHY_INTERFACE_MODE_USXGMII ||
+		    bp->phy_interface == PHY_INTERFACE_MODE_XGMII) {
+			supported = SUPPORTED_10000baseT_Full
+				| SUPPORTED_FIBRE | SUPPORTED_Pause;
+			advertising = ADVERTISED_10000baseT_Full
+				| ADVERTISED_FIBRE | ADVERTISED_Pause;
+			kset->base.port = PORT_FIBRE;
+			kset->base.transceiver = XCVR_INTERNAL;
+		} else if (bp->phy_interface == PHY_INTERFACE_MODE_SGMII) {
+			supported = SUPPORTED_2500baseX_Full | SUPPORTED_1000baseT_Full
+				| SUPPORTED_100baseT_Full | SUPPORTED_10baseT_Full
+				| SUPPORTED_FIBRE | SUPPORTED_Pause;
+			advertising = ADVERTISED_2500baseX_Full | ADVERTISED_1000baseT_Full
+				| ADVERTISED_100baseT_Full | ADVERTISED_10baseT_Full
+				| ADVERTISED_FIBRE | ADVERTISED_Pause;
+			kset->base.port = PORT_FIBRE;
+			kset->base.transceiver = XCVR_INTERNAL;
+		}  else if (bp->phy_interface == PHY_INTERFACE_MODE_RGMII) {
+			supported = SUPPORTED_1000baseT_Full | SUPPORTED_100baseT_Full
+				| SUPPORTED_10baseT_Full | SUPPORTED_TP;
+			advertising = ADVERTISED_1000baseT_Full | ADVERTISED_100baseT_Full
+				| ADVERTISED_10baseT_Full | ADVERTISED_TP;
+		} else if (bp->phy_interface == PHY_INTERFACE_MODE_RMII) {
+			supported = SUPPORTED_100baseT_Full
+				| SUPPORTED_10baseT_Full | SUPPORTED_TP;
+			advertising = ADVERTISED_100baseT_Full
+				| ADVERTISED_10baseT_Full | ADVERTISED_TP;
+		}
+
+		ethtool_convert_legacy_u32_to_link_mode(kset->link_modes.supported,
+							supported);
+		ethtool_convert_legacy_u32_to_link_mode(kset->link_modes.advertising,
+							advertising);
+		kset->base.speed = bp->speed;
+		kset->base.duplex = bp->duplex;
+	} else {
+		phylink_ethtool_ksettings_get(bp->phylink, kset);
+	}
+
+	return ret;
 }
 
 static int macb_set_link_ksettings(struct net_device *netdev,
 				   const struct ethtool_link_ksettings *kset)
 {
 	struct macb *bp = netdev_priv(netdev);
+	int ret = 0;
 
-	return phylink_ethtool_ksettings_set(bp->phylink, kset);
+	if (!phylink_expects_phy(bp->phylink)) {
+		netdev_err(netdev, "fixed link interface not supported set link\n");
+		ret = -EOPNOTSUPP;
+	} else {
+		ret = phylink_ethtool_ksettings_set(bp->phylink, kset);
+	}
+
+	return ret;
 }
 
 static void macb_get_ringparam(struct net_device *netdev,
@@ -5778,11 +5837,11 @@ static int macb_remove(struct platform_device *pdev)
 
 	if (dev) {
 		bp = netdev_priv(dev);
+		unregister_netdev(dev);
 		phy_exit(bp->sgmii_phy);
 		mdiobus_unregister(bp->mii_bus);
 		mdiobus_free(bp->mii_bus);
 
-		unregister_netdev(dev);
 		tasklet_kill(&bp->hresp_err_tasklet);
 		pm_runtime_disable(&pdev->dev);
 		pm_runtime_dont_use_autosuspend(&pdev->dev);
