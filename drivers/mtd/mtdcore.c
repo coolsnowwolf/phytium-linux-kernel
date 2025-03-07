@@ -552,6 +552,7 @@ static int mtd_nvmem_add(struct mtd_info *mtd)
 	config.dev = &mtd->dev;
 	config.name = dev_name(&mtd->dev);
 	config.owner = THIS_MODULE;
+	config.add_legacy_fixed_of_cells = of_device_is_compatible(node, "nvmem-cells");
 	config.reg_read = mtd_nvmem_reg_read;
 	config.size = mtd->size;
 	config.word_size = 1;
@@ -742,7 +743,8 @@ int add_mtd_device(struct mtd_info *mtd)
 	dev_set_name(&mtd->dev, "mtd%d", i);
 	dev_set_drvdata(&mtd->dev, mtd);
 	mtd_check_of_node(mtd);
-	of_node_get(mtd_get_of_node(mtd));
+	if (mtd->dev.of_node)
+		of_node_get(mtd_get_of_node(mtd));
 	error = device_register(&mtd->dev);
 	if (error) {
 		put_device(&mtd->dev);
@@ -898,12 +900,14 @@ static struct nvmem_device *mtd_otp_nvmem_register(struct mtd_info *mtd,
 	config.name = compatible;
 	config.id = NVMEM_DEVID_AUTO;
 	config.owner = THIS_MODULE;
+	config.add_legacy_fixed_of_cells = !mtd_type_is_nand(mtd);
 	config.type = NVMEM_TYPE_OTP;
 	config.root_only = true;
 	config.ignore_wp = true;
 	config.reg_read = reg_read;
 	config.size = size;
-	config.of_node = np;
+	if (IS_ENABLED(CONFIG_OF))
+		config.of_node = np;
 	config.priv = mtd;
 
 	nvmem = nvmem_register(&config);
@@ -911,7 +915,8 @@ static struct nvmem_device *mtd_otp_nvmem_register(struct mtd_info *mtd,
 	if (IS_ERR(nvmem) && PTR_ERR(nvmem) == -EOPNOTSUPP)
 		nvmem = NULL;
 
-	of_node_put(np);
+	if (IS_ENABLED(CONFIG_OF))
+		of_node_put(np);
 
 	return nvmem;
 }
@@ -953,8 +958,10 @@ static int mtd_otp_nvmem_add(struct mtd_info *mtd)
 
 	if (mtd->_get_user_prot_info && mtd->_read_user_prot_reg) {
 		size = mtd_otp_size(mtd, true);
-		if (size < 0)
-			return size;
+		if (size < 0) {
+			err = size;
+			goto err;
+		}
 
 		if (size > 0) {
 			nvmem = mtd_otp_nvmem_register(mtd, "user-otp", size,

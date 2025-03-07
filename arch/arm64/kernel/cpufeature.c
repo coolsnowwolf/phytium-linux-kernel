@@ -1686,7 +1686,7 @@ static bool unmap_kernel_at_el0(const struct arm64_cpu_capabilities *entry,
 		MIDR_ALL_VERSIONS(MIDR_CORTEX_A73),
 		MIDR_ALL_VERSIONS(MIDR_HISI_TSV110),
 		MIDR_ALL_VERSIONS(MIDR_NVIDIA_CARMEL),
-		MIDR_ALL_VERSIONS(MIDR_PHYTIUM_FTC310),
+		MIDR_ALL_VERSIONS(MIDR_PHYTIUM_FTC303),
 		MIDR_ALL_VERSIONS(MIDR_PHYTIUM_FTC660),
 		MIDR_ALL_VERSIONS(MIDR_PHYTIUM_FTC661),
 		MIDR_ALL_VERSIONS(MIDR_PHYTIUM_PS17064),
@@ -2195,6 +2195,17 @@ static void cpu_enable_mte(struct arm64_cpu_capabilities const *cap)
 	kasan_init_hw_tags_cpu();
 }
 #endif /* CONFIG_ARM64_MTE */
+
+static void user_feature_fixup(void)
+{
+	if (cpus_have_cap(ARM64_WORKAROUND_SPECULATIVE_SSBS)) {
+		struct arm64_ftr_reg *regp;
+
+		regp = get_arm64_ftr_reg(SYS_ID_AA64PFR1_EL1);
+		if (regp)
+			regp->user_mask &= ~ID_AA64PFR1_EL1_SSBS_MASK;
+	}
+}
 
 static void elf_hwcap_fixup(void)
 {
@@ -3351,6 +3362,7 @@ void __init setup_cpu_features(void)
 	u32 cwg;
 
 	setup_system_capabilities();
+	user_feature_fixup();
 	setup_elf_hwcaps(arm64_elf_hwcaps);
 
 	if (system_supports_32bit_el0()) {

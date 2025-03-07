@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
+
+/*
+ * Copyright (c) 2022, Phytium Technology Co., Ltd.
+ */
+
 #include <linux/module.h>
 #include <linux/kernel.h>
 //#include <linux/usb/hcd.h>
@@ -11,6 +16,7 @@
 #include "core.h"
 #include "hw-regs.h"
 
+#define PHYTIUM_OTG_V1_VERSION "1.0.2"
 #define PHYTIUM_OTG_USB_LOADED  3
 #define USB2_2_BASE_ADDRESS 0x31800000
 
@@ -215,3 +221,4 @@ module_platform_driver(phytium_otg_driver);
 MODULE_AUTHOR("Chen Zhenhua <chenzhenhua@phytium.com.cn>");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Phytium usb platform wrapper");
+MODULE_VERSION(PHYTIUM_OTG_V1_VERSION);

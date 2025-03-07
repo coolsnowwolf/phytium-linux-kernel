@@ -1773,14 +1773,30 @@ iommu_group_alloc_default_domain(struct iommu_group *group, int req_type)
 		list_first_entry(&group->devices, struct group_device, list)
 			->dev->bus;
 	struct iommu_domain *dom;
+#ifdef CONFIG_SMMU_BYPASS_DEV
+	struct device *dev =
+		list_first_entry(&group->devices, struct group_device, list)->dev;
+	const struct iommu_ops *ops = dev_iommu_ops(dev);
+	unsigned int type = iommu_def_domain_type;
+#endif
 
 	lockdep_assert_held(&group->mutex);
 
 	if (req_type)
 		return __iommu_group_alloc_default_domain(bus, group, req_type);
 
+#ifdef CONFIG_SMMU_BYPASS_DEV
+		/* direct allocate required default domain type for some specific devices. */
+		if (ops->device_domain_type != NULL) {
+			if (ops->device_domain_type(dev, &type))
+				type = iommu_def_domain_type;
+		}
+
+		dom = __iommu_group_alloc_default_domain(bus, group, type);
+#else
 	/* The driver gave no guidance on what type to use, try the default */
 	dom = __iommu_group_alloc_default_domain(bus, group, iommu_def_domain_type);
+#endif
 	if (dom)
 		return dom;
 
@@ -3394,15 +3410,26 @@ EXPORT_SYMBOL_GPL(iommu_group_dma_owner_claimed);
 static int __iommu_set_group_pasid(struct iommu_domain *domain,
 				   struct iommu_group *group, ioasid_t pasid)
 {
-	struct group_device *device;
-	int ret = 0;
+	struct group_device *device, *last_gdev;
+	int ret;
 
 	for_each_group_device(group, device) {
 		ret = domain->ops->set_dev_pasid(domain, device->dev, pasid);
 		if (ret)
-			break;
+			goto err_revert;
 	}
 
+	return 0;
+
+err_revert:
+	last_gdev = device;
+	for_each_group_device(group, device) {
+		const struct iommu_ops *ops = dev_iommu_ops(device->dev);
+
+		if (device == last_gdev)
+			break;
+		ops->remove_dev_pasid(device->dev, pasid);
+	}
 	return ret;
 }
 
@@ -3448,10 +3475,8 @@ int iommu_attach_device_pasid(struct iommu_domain *domain,
 	}
 
 	ret = __iommu_set_group_pasid(domain, group, pasid);
-	if (ret) {
-		__iommu_remove_group_pasid(group, pasid);
+	if (ret)
 		xa_erase(&group->pasid_array, pasid);
-	}
 out_unlock:
 	mutex_unlock(&group->mutex);
 	iommu_group_put(group);
