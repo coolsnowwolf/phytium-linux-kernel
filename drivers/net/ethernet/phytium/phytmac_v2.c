@@ -842,6 +842,7 @@ static int phytmac_pcs_linkdown(struct phytmac *pdata)
 static unsigned int phytmac_pcs_get_link(struct phytmac *pdata, phy_interface_t interface)
 {
 	if (interface == PHY_INTERFACE_MODE_SGMII ||
+	    interface == PHY_INTERFACE_MODE_1000BASEX ||
 	    interface == PHY_INTERFACE_MODE_2500BASEX)
 		return PHYTMAC_READ_BITS(pdata, PHYTMAC_NETWORK_STATUS, LINK);
 	else if (interface == PHY_INTERFACE_MODE_USXGMII ||
@@ -933,14 +934,32 @@ static unsigned int phytmac_rx_map_desc(struct phytmac_queue *queue, u32 index, 
 	return 0;
 }
 
+static unsigned int phytmac_zero_rx_desc_addr(struct phytmac_dma_desc *desc)
+{
+	desc->desc2 = 0;
+	desc->desc0 = PHYTMAC_BIT(RXUSED);
+
+	return 0;
+}
+
 static int phytmac_tx_complete(const struct phytmac_dma_desc *desc)
 {
 	return PHYTMAC_GET_BITS(desc->desc1, TXUSED);
 }
 
-static int phytmac_rx_complete(const struct phytmac_dma_desc *desc)
+static bool phytmac_rx_complete(const struct phytmac_dma_desc *desc)
 {
-	return PHYTMAC_GET_BITS(desc->desc0, RXUSED);
+	dma_addr_t addr;
+	bool used;
+
+	used = PHYTMAC_GET_BITS(desc->desc0, RXUSED);
+	addr = ((u64)(desc->desc2) << 32);
+	addr |= desc->desc0 & 0xfffffff8;
+
+	if (used != 0 && addr != 0)
+		return true;
+	else
+		return false;
 }
 
 static int phytmac_rx_pkt_len(struct phytmac *pdata, const struct phytmac_dma_desc *desc)
@@ -949,16 +968,6 @@ static int phytmac_rx_pkt_len(struct phytmac *pdata, const struct phytmac_dma_de
 		return desc->desc1 & PHYTMAC_RXJFRMLEN_MASK;
 	else
 		return desc->desc1 & PHYTMAC_RXFRMLEN_MASK;
-}
-
-static dma_addr_t phytmac_get_desc_addr(const struct phytmac_dma_desc *desc)
-{
-	dma_addr_t addr = 0;
-
-	addr = ((u64)(desc->desc2) << 32);
-
-	addr |= (desc->desc0 & 0xfffffffc);
-	return addr;
 }
 
 static bool phytmac_rx_checksum(const struct phytmac_dma_desc *desc)
@@ -999,7 +1008,7 @@ static void phytmac_clear_rx_desc(struct phytmac_queue *queue, int begin, int en
 	if (begin > end)
 		tmp = end + queue->pdata->rx_ring_size;
 
-	for (frag = begin; frag != end; frag++) {
+	for (frag = begin; frag != tmp; frag++) {
 		desc = phytmac_get_rx_desc(queue, frag);
 		desc->desc0 &= ~PHYTMAC_BIT(RXUSED);
 	}
@@ -1228,7 +1237,6 @@ struct phytmac_hw_if phytmac_2p0_hw = {
 	.tx_complete = phytmac_tx_complete,
 	.rx_complete = phytmac_rx_complete,
 	.get_rx_pkt_len = phytmac_rx_pkt_len,
-	.get_desc_addr = phytmac_get_desc_addr,
 	.init_rx_map = phytmac_init_rx_map_desc,
 	.rx_map = phytmac_rx_map_desc,
 	.rx_checksum = phytmac_rx_checksum,
@@ -1237,6 +1245,7 @@ struct phytmac_hw_if phytmac_2p0_hw = {
 	.rx_pkt_end = phytmac_rx_eof,
 	.clear_rx_desc = phytmac_clear_rx_desc,
 	.clear_tx_desc = phytmac_clear_tx_desc,
+	.zero_rx_desc_addr = phytmac_zero_rx_desc_addr,
 
 	/* ptp */
 	.init_ts_hw = phytmac_ptp_init_hw,

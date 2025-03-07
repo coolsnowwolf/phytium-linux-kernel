@@ -36,6 +36,8 @@
 #include <linux/pci.h>
 #include <net/ncsi.h>
 #include <linux/netdevice.h>
+#include <linux/prefetch.h>
+#include <linux/skbuff.h>
 #include "phytmac.h"
 #include "phytmac_ptp.h"
 
@@ -46,6 +48,7 @@ MODULE_PARM_DESC(debug, "Debug level (0=none,...,16=all)");
 #define RX_BUFFER_MULTIPLE	64  /* bytes */
 #define MAX_MTU 3072
 #define RING_ADDR_INTERVAL 128
+#define MAX_RING_ADDR_ALLOC_TIMES 3
 
 #define RX_RING_BYTES(pdata)	(sizeof(struct phytmac_dma_desc)	\
 				 * (pdata)->rx_ring_size)
@@ -59,6 +62,23 @@ MODULE_PARM_DESC(debug, "Debug level (0=none,...,16=all)");
  * false amba_error in TX path from the DMA assuming there is not enough
  * space in the SRAM (16KB) even when there is.
  */
+
+static int phytmac_queue_phyaddr_check(struct phytmac *pdata, dma_addr_t ring_base_addr,
+				       int offset)
+{
+	u32 bus_addr_high;
+	int i;
+
+	/* Check the high address of the DMA ring. */
+	bus_addr_high = upper_32_bits(ring_base_addr);
+	for (i = 1; i < pdata->queues_num; i++) {
+		ring_base_addr += offset;
+		if (bus_addr_high != upper_32_bits(ring_base_addr))
+			return -EFAULT;
+	}
+
+	return 0;
+}
 
 static int phytmac_change_mtu(struct net_device *ndev, int new_mtu)
 {
@@ -90,6 +110,8 @@ static int phytmac_set_mac_address(struct net_device *netdev, void *addr)
 	eth_hw_addr_set(netdev, saddr->sa_data);
 
 	hw_if->set_mac_address(pdata, saddr->sa_data);
+
+	phytmac_set_bios_wol_enable(pdata, pdata->wol ? 1 : 0);
 
 	return 0;
 }
@@ -176,7 +198,6 @@ static int phytmac_mdio_write_c45(struct mii_bus *bus, int mii_id, int devad, in
 
 	return 0;
 }
-
 static inline int hash_bit_value(int bitnr, __u8 *addr)
 {
 	if (addr[bitnr / 8] & (1 << (bitnr % 8)))
@@ -276,27 +297,18 @@ static struct net_device_stats *phytmac_get_stats(struct net_device *dev)
 	return nstat;
 }
 
-static int phytmac_calc_rx_buf_len(struct phytmac *pdata, u32 mtu)
+static inline int phytmac_calc_rx_buf_len(void)
 {
-	unsigned int size = mtu + ETH_HLEN + ETH_FCS_LEN;
-	int rx_buf_len = roundup(size, RX_BUFFER_MULTIPLE);
-
-	netdev_dbg(pdata->ndev, "mtu [%u] rx_buffer_size [%u]\n",
-		   mtu, rx_buf_len);
-
-	return rx_buf_len;
+#if (PAGE_SIZE < 8192)
+	return rounddown(PHYTMAC_MAX_FRAME_BUILD_SKB, RX_BUFFER_MULTIPLE);
+#endif
+	return rounddown(PHYTMAC_RXBUFFER_2048, RX_BUFFER_MULTIPLE);
 }
 
 inline struct phytmac_dma_desc *phytmac_get_rx_desc(struct phytmac_queue *queue,
 					     unsigned int index)
 {
 	return &queue->rx_ring[index & (queue->pdata->rx_ring_size - 1)];
-}
-
-struct sk_buff *phytmac_get_rx_skb(struct phytmac_queue *queue,
-				   unsigned int index)
-{
-	return queue->rx_skb[index & (queue->pdata->rx_ring_size - 1)];
 }
 
 struct phytmac_tx_skb *phytmac_get_tx_skb(struct phytmac_queue *queue,
@@ -309,6 +321,49 @@ inline struct phytmac_dma_desc *phytmac_get_tx_desc(struct phytmac_queue *queue,
 					     unsigned int index)
 {
 	return &queue->tx_ring[index & (queue->pdata->tx_ring_size - 1)];
+}
+
+static void phytmac_rx_unmap(struct phytmac_queue *queue)
+{
+	struct phytmac_rx_buffer *rx_buffer_info;
+	struct phytmac *pdata = queue->pdata;
+	int i;
+
+	if (queue->rx_buffer_info) {
+		/* Free all the Rx ring sk_buffs */
+		i = queue->rx_tail;
+
+		while (i != queue->rx_next_to_alloc) {
+			rx_buffer_info = &queue->rx_buffer_info[i];
+
+			/* Invalidate cache lines that may have been written to by
+			 * device so that we avoid corrupting memory.
+			 */
+			dma_sync_single_range_for_cpu(pdata->dev,
+						      rx_buffer_info->addr,
+						      rx_buffer_info->page_offset,
+						      pdata->rx_buffer_len,
+						      DMA_FROM_DEVICE);
+
+			/* free resources associated with mapping */
+			dma_unmap_page_attrs(pdata->dev,
+					     rx_buffer_info->addr,
+					     PHYTMAC_RX_PAGE_SIZE,
+					     DMA_FROM_DEVICE,
+					     PHYTMAC_RX_DMA_ATTR);
+
+			__page_frag_cache_drain(rx_buffer_info->page,
+						rx_buffer_info->pagecnt_bias);
+
+			i++;
+			if (i == pdata->rx_ring_size)
+				i = 0;
+		}
+
+		queue->rx_tail = 0;
+		queue->rx_head = 0;
+		queue->rx_next_to_alloc = 0;
+	}
 }
 
 static int phytmac_free_tx_resource(struct phytmac *pdata)
@@ -345,14 +400,10 @@ static int phytmac_free_tx_resource(struct phytmac *pdata)
 static int phytmac_free_rx_resource(struct phytmac *pdata)
 {
 	struct phytmac_queue *queue;
-	struct sk_buff *skb;
-	struct phytmac_dma_desc *desc;
-	struct phytmac_hw_if *hw_if = pdata->hw_if;
 	struct phytmac_dma_desc *rx_ring_base = NULL;
 	dma_addr_t rx_ring_base_addr;
-	dma_addr_t addr;
 	unsigned int q;
-	int size, i;
+	int size;
 
 	queue = pdata->queues;
 	if (queue->rx_ring) {
@@ -361,25 +412,15 @@ static int phytmac_free_rx_resource(struct phytmac *pdata)
 	}
 
 	for (q = 0, queue = pdata->queues; q < pdata->queues_num; ++q, ++queue) {
-		if (queue->rx_skb) {
-			for (i = 0; i < pdata->rx_ring_size; i++) {
-				skb = phytmac_get_rx_skb(queue, i);
-				if (skb) {
-					desc = &queue->rx_ring[i];
-					addr = hw_if->get_desc_addr(desc);
-					dma_unmap_single(pdata->dev, addr, pdata->rx_buffer_len,
-							 DMA_FROM_DEVICE);
-					dev_kfree_skb_any(skb);
-					skb = NULL;
-				}
-			}
-
-			kfree(queue->rx_skb);
-			queue->rx_skb = NULL;
-		}
+		phytmac_rx_unmap(queue);
 
 		if (queue->rx_ring)
 			queue->rx_ring = NULL;
+
+		if (queue->rx_buffer_info) {
+			vfree(queue->rx_buffer_info);
+			queue->rx_buffer_info = NULL;
+		}
 	}
 
 	if (rx_ring_base) {
@@ -397,26 +438,44 @@ static int phytmac_alloc_tx_resource(struct phytmac *pdata)
 	struct phytmac_dma_desc *tx_ring_base;
 	dma_addr_t tx_ring_base_addr;
 	unsigned int q;
-	int size;
+	int tx_offset;
+	int tx_size;
+	int size = 0;
+	int ret, i;
 
-	size = pdata->queues_num * (TX_RING_BYTES(pdata) + pdata->tx_bd_prefetch +
-				    RING_ADDR_INTERVAL);
-	tx_ring_base = dma_alloc_coherent(pdata->dev, size,
-					  &tx_ring_base_addr, GFP_KERNEL);
-	if (!tx_ring_base)
-		goto err;
+	tx_offset = TX_RING_BYTES(pdata) + pdata->tx_bd_prefetch + RING_ADDR_INTERVAL;
+	tx_offset = ALIGN(tx_offset, 4096);
+	tx_size = pdata->queues_num * tx_offset;
+	for (i = 0; i < MAX_RING_ADDR_ALLOC_TIMES + 1; i++) {
+		if (i == MAX_RING_ADDR_ALLOC_TIMES)
+			goto err;
+
+		tx_ring_base = dma_alloc_coherent(pdata->dev, tx_size,
+						  &tx_ring_base_addr, GFP_KERNEL);
+		if (!tx_ring_base)
+			continue;
+
+		ret = phytmac_queue_phyaddr_check(pdata, tx_ring_base_addr,
+						  tx_offset);
+		if (ret) {
+			dma_free_coherent(pdata->dev, tx_size, tx_ring_base,
+					  tx_ring_base_addr);
+			continue;
+		} else {
+			break;
+		}
+	}
 
 	for (q = 0, queue = pdata->queues; q < pdata->queues_num; ++q, ++queue) {
-		size = TX_RING_BYTES(pdata) + pdata->tx_bd_prefetch + RING_ADDR_INTERVAL;
-		queue->tx_ring = (void *)tx_ring_base + q * size;
-		queue->tx_ring_addr = tx_ring_base_addr + q * size;
+		queue->tx_ring = (void *)tx_ring_base + q * tx_offset;
+		queue->tx_ring_addr = tx_ring_base_addr + q * tx_offset;
 		if (!queue->tx_ring)
 			goto err;
 
 		if (netif_msg_drv(pdata))
 			netdev_info(pdata->ndev,
 				    "Allocated TX ring for queue %u of %d bytes at %08lx\n",
-				    q, size, (unsigned long)queue->tx_ring_addr);
+				    q, tx_offset, (unsigned long)queue->tx_ring_addr);
 
 		size = pdata->tx_ring_size * sizeof(struct phytmac_tx_skb);
 		queue->tx_skb = kzalloc(size, GFP_KERNEL);
@@ -428,7 +487,6 @@ static int phytmac_alloc_tx_resource(struct phytmac *pdata)
 				    "Allocated %d TX struct tx_skb entries at %p\n",
 				    pdata->tx_ring_size, queue->tx_skb);
 	}
-	tx_ring_base = NULL;
 
 	return 0;
 err:
@@ -440,46 +498,53 @@ err:
 static int phytmac_alloc_rx_resource(struct phytmac *pdata)
 {
 	struct phytmac_queue *queue;
-	struct phytmac_hw_if *hw_if = pdata->hw_if;
 	struct phytmac_dma_desc *rx_ring_base;
 	dma_addr_t rx_ring_base_addr;
+	int rx_offset;
+	int rx_size;
 	unsigned int q;
-	int size;
-	int i;
+	int size = 0;
+	int ret, i;
 
-	size = pdata->queues_num * (RX_RING_BYTES(pdata) + pdata->rx_bd_prefetch +
-				    RING_ADDR_INTERVAL);
-	rx_ring_base = dma_alloc_coherent(pdata->dev, size,
-					  &rx_ring_base_addr, GFP_KERNEL);
-	if (!rx_ring_base)
-		goto err;
+	rx_offset = RX_RING_BYTES(pdata) + pdata->rx_bd_prefetch + RING_ADDR_INTERVAL;
+	rx_offset = ALIGN(rx_offset, 4096);
+	rx_size = pdata->queues_num * rx_offset;
+	for (i = 0; i < MAX_RING_ADDR_ALLOC_TIMES + 1; i++) {
+		if (i == MAX_RING_ADDR_ALLOC_TIMES)
+			goto err;
+
+		rx_ring_base = dma_alloc_coherent(pdata->dev, rx_size,
+						  &rx_ring_base_addr, GFP_KERNEL);
+		if (!rx_ring_base)
+			continue;
+
+		ret = phytmac_queue_phyaddr_check(pdata, rx_ring_base_addr,
+						  rx_offset);
+		if (ret) {
+			dma_free_coherent(pdata->dev, rx_size, rx_ring_base,
+					  rx_ring_base_addr);
+			continue;
+		} else {
+			break;
+		}
+	}
 
 	for (q = 0, queue = pdata->queues; q < pdata->queues_num; ++q, ++queue) {
-		size = RX_RING_BYTES(pdata) + pdata->rx_bd_prefetch + RING_ADDR_INTERVAL;
-		queue->rx_ring = (void *)rx_ring_base + q * size;
-		queue->rx_ring_addr = rx_ring_base_addr + q * size;
+		queue->rx_ring = (void *)rx_ring_base + q * rx_offset;
+		queue->rx_ring_addr = rx_ring_base_addr + q * rx_offset;
 		if (!queue->rx_ring)
 			goto err;
 
 		if (netif_msg_drv(pdata))
 			netdev_info(pdata->ndev,
 				    "Allocated RX ring for queue %u of %d bytes at %08lx\n",
-				    q, size, (unsigned long)queue->rx_ring_addr);
+				    q, rx_offset, (unsigned long)queue->rx_ring_addr);
 
-		for (i = 0; i < pdata->rx_ring_size; i++)
-			hw_if->init_rx_map(queue, i);
-
-		size = pdata->rx_ring_size * sizeof(struct sk_buff *);
-		queue->rx_skb = kzalloc(size, GFP_KERNEL);
-		if (!queue->rx_skb)
+		size = pdata->rx_ring_size * sizeof(struct phytmac_rx_buffer);
+		queue->rx_buffer_info = vzalloc(size);
+		if (!queue->rx_buffer_info)
 			goto err;
-
-		if (netif_msg_drv(pdata))
-			netdev_info(pdata->ndev,
-				    "Allocated %d RX struct sk_buff entries at %p\n",
-				    pdata->rx_ring_size, queue->rx_skb);
 	}
-	rx_ring_base = NULL;
 
 	return 0;
 err:
@@ -490,10 +555,9 @@ err:
 
 static int phytmac_alloc_resource(struct phytmac *pdata)
 {
-	struct net_device *ndev = pdata->ndev;
 	int ret;
 
-	pdata->rx_buffer_len = phytmac_calc_rx_buf_len(pdata, ndev->mtu);
+	pdata->rx_buffer_len = phytmac_calc_rx_buf_len();
 
 	if (netif_msg_drv(pdata))
 		netdev_info(pdata->ndev, "alloc resource, rx_buffer_len = %d\n",
@@ -604,30 +668,221 @@ static void phytmac_dump_pkt(struct phytmac *pdata, struct sk_buff *skb, bool tx
 		       skb->data, skb->len, true);
 }
 
+static bool phytmac_alloc_mapped_page(struct phytmac *pdata,
+				      struct phytmac_rx_buffer *bi)
+{
+	struct page *page = bi->page;
+	dma_addr_t dma;
+
+	/* since we are recycling buffers we should seldom need to alloc */
+	if (likely(page))
+		return true;
+
+	/* alloc new page for storage */
+	page = __dev_alloc_pages(PHYTMAC_GFP_FLAGS, PHYTMAC_RX_PAGE_ORDER);
+	if (unlikely(!page)) {
+		netdev_err(pdata->ndev, "rx alloc page failed\n");
+		return false;
+	}
+
+	/* map page for use */
+	dma = dma_map_page_attrs(pdata->dev, page, 0,
+				 PHYTMAC_RX_PAGE_SIZE,
+				 DMA_FROM_DEVICE, PHYTMAC_RX_DMA_ATTR);
+	if (dma_mapping_error(pdata->dev, dma)) {
+		__free_pages(page, PHYTMAC_RX_PAGE_ORDER);
+		return false;
+	}
+
+	bi->addr = dma;
+	bi->page = page;
+	bi->page_offset = PHYTMAC_SKB_PAD;
+	bi->pagecnt_bias = 1;
+
+	return true;
+}
+
+static bool phytmac_can_reuse_rx_page(struct phytmac_rx_buffer *rx_buffer)
+{
+	unsigned int pagecnt_bias = rx_buffer->pagecnt_bias;
+	struct page *page = rx_buffer->page;
+
+	/* avoid re-using remote and pfmemalloc pages */
+	if (!dev_page_is_reusable(page))
+		return false;
+
+#if (PAGE_SIZE < 8192)
+	/* if we are only owner of page we can reuse it */
+	if (unlikely((page_ref_count(page) - pagecnt_bias) > 1))
+		return false;
+#else
+#define PHYTMAC_LAST_OFFSET \
+	(SKB_WITH_OVERHEAD(PAGE_SIZE) - PHYTMAC_RXBUFFER_2048)
+
+	if (rx_buffer->page_offset > PHYTMAC_LAST_OFFSET)
+		return false;
+#endif
+
+	/* If we have drained the page fragment pool we need to update
+	 * the pagecnt_bias and page count so that we fully restock the
+	 * number of references the driver holds.
+	 */
+	if (unlikely(!pagecnt_bias)) {
+		page_ref_add(page, USHRT_MAX);
+		rx_buffer->pagecnt_bias = USHRT_MAX;
+	}
+
+	return true;
+}
+
+static void phytmac_reuse_rx_page(struct phytmac_queue *queue,
+				  struct phytmac_rx_buffer *old_buff)
+{
+	struct phytmac_rx_buffer *new_buff;
+	struct phytmac *pdata = queue->pdata;
+	u16 nta = queue->rx_next_to_alloc;
+
+	new_buff = &queue->rx_buffer_info[nta & (pdata->rx_ring_size - 1)];
+
+	/* update, and store next to alloc */
+	nta++;
+	queue->rx_next_to_alloc = (nta < pdata->rx_ring_size) ? nta : 0;
+
+	/* Transfer page from old buffer to new buffer.
+	 * Move each member individually to avoid possible store
+	 * forwarding stalls.
+	 */
+	new_buff->addr		= old_buff->addr;
+	new_buff->page		= old_buff->page;
+	new_buff->page_offset	= old_buff->page_offset;
+	new_buff->pagecnt_bias	= old_buff->pagecnt_bias;
+}
+
+static struct phytmac_rx_buffer *phytmac_get_rx_buffer(struct phytmac_queue *queue,
+						       unsigned int index,
+						       const unsigned int size)
+{
+	struct phytmac_rx_buffer *rx_buffer;
+	struct phytmac *pdata = queue->pdata;
+
+	rx_buffer = &queue->rx_buffer_info[index & (pdata->rx_ring_size - 1)];
+	prefetchw(rx_buffer->page);
+
+	/* we are reusing so sync this buffer for CPU use */
+	dma_sync_single_range_for_cpu(pdata->dev,
+				      rx_buffer->addr,
+				      rx_buffer->page_offset,
+				      size,
+				      DMA_FROM_DEVICE);
+
+	rx_buffer->pagecnt_bias--;
+
+	return rx_buffer;
+}
+
+static void  phytmac_put_rx_buffer(struct phytmac_queue *queue,
+				   struct phytmac_rx_buffer *rx_buffer)
+{
+	struct phytmac *pdata = queue->pdata;
+
+	if (phytmac_can_reuse_rx_page(rx_buffer)) {
+		/* hand second half of page back to the ring */
+		phytmac_reuse_rx_page(queue, rx_buffer);
+	}  else {
+		dma_unmap_page_attrs(pdata->dev, rx_buffer->addr,
+				     PHYTMAC_RX_PAGE_SIZE,
+				     DMA_FROM_DEVICE, PHYTMAC_RX_DMA_ATTR);
+		__page_frag_cache_drain(rx_buffer->page,
+					rx_buffer->pagecnt_bias);
+	}
+
+	/* clear contents of rx_buffer */
+	rx_buffer->page = NULL;
+}
+
+static void phytmac_add_rx_frag(struct phytmac_queue *queue,
+				struct phytmac_rx_buffer *rx_buffer,
+				struct sk_buff *skb,
+				unsigned int size)
+{
+	unsigned int truesize;
+
+#if (PAGE_SIZE < 8192)
+	truesize = PHYTMAC_RX_PAGE_SIZE / 2;
+#else
+	truesize = SKB_DATA_ALIGN(PHYTMAC_SKB_PAD + size);
+#endif
+
+	skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags, rx_buffer->page,
+			rx_buffer->page_offset, size, truesize);
+#if (PAGE_SIZE < 8192)
+	rx_buffer->page_offset ^= truesize;
+#else
+	rx_buffer->page_offset += truesize;
+#endif
+}
+
+static struct sk_buff *phytmac_build_skb(struct phytmac_rx_buffer *rx_buffer,
+					 unsigned int size)
+{
+	struct sk_buff *skb;
+	unsigned int truesize;
+	void *va;
+
+#if (PAGE_SIZE < 8192)
+	truesize = PHYTMAC_RX_PAGE_SIZE / 2;
+#else
+	truesize = SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
+				  SKB_DATA_ALIGN(PHYTMAC_SKB_PAD + size);
+#endif
+
+	va = page_address(rx_buffer->page) + rx_buffer->page_offset;
+	/* prefetch first cache line of first page */
+	prefetch(va);
+
+	/* build an skb around the page buffer */
+	skb = build_skb(va - PHYTMAC_SKB_PAD, truesize);
+	if (unlikely(!skb))
+		return NULL;
+
+	/* update pointers within the skb to store the data */
+	skb_reserve(skb, PHYTMAC_SKB_PAD);
+	__skb_put(skb, size);
+
+	/* update buffer offset */
+#if (PAGE_SIZE < 8192)
+	rx_buffer->page_offset ^= truesize;
+#else
+	rx_buffer->page_offset += truesize;
+#endif
+
+	return skb;
+}
+
 static struct sk_buff *phytmac_rx_single(struct phytmac_queue *queue, struct phytmac_dma_desc *desc)
 {
 	struct phytmac *pdata = queue->pdata;
 	struct phytmac_hw_if *hw_if = pdata->hw_if;
-	struct sk_buff *skb;
+	struct phytmac_rx_buffer *rx_buffer;
+	struct sk_buff *skb = NULL;
 	unsigned int len;
-	dma_addr_t addr;
 
-	skb = phytmac_get_rx_skb(queue, queue->rx_tail);
+	len = hw_if->get_rx_pkt_len(pdata, desc);
+	rx_buffer = phytmac_get_rx_buffer(queue, queue->rx_tail, len);
+	hw_if->zero_rx_desc_addr(desc);
+
+	skb = phytmac_build_skb(rx_buffer, len);
 	if (unlikely(!skb)) {
 		netdev_err(pdata->ndev,
-			   "inconsistent Rx descriptor chain\n");
+			   "rx single build skb failed\n");
 		pdata->ndev->stats.rx_dropped++;
 		queue->stats.rx_dropped++;
+		rx_buffer->pagecnt_bias++;
 		return NULL;
 	}
 
-	queue->rx_skb[queue->rx_tail & (pdata->rx_ring_size - 1)] = NULL;
-	len = hw_if->get_rx_pkt_len(pdata, desc);
-	addr = hw_if->get_desc_addr(desc);
+	phytmac_put_rx_buffer(queue, rx_buffer);
 
-	skb_put(skb, len);
-	dma_unmap_single(pdata->dev, addr,
-			 pdata->rx_buffer_len, DMA_FROM_DEVICE);
 	skb->protocol = eth_type_trans(skb, pdata->ndev);
 	skb_checksum_none_assert(skb);
 
@@ -643,27 +898,58 @@ static struct sk_buff *phytmac_rx_single(struct phytmac_queue *queue, struct phy
 }
 
 static struct sk_buff *phytmac_rx_frame(struct phytmac_queue *queue,
-					unsigned int first_frag, unsigned int last_frag, int len)
+					unsigned int first_frag, unsigned int last_frag,
+					unsigned int total_len)
 {
-	unsigned int offset = 0;
 	unsigned int frag = 0;
-	unsigned int entry = 0;
-	dma_addr_t addr = 0;
 	struct sk_buff *skb;
 	struct phytmac_dma_desc *desc;
 	struct phytmac *pdata = queue->pdata;
 	struct phytmac_hw_if *hw_if = pdata->hw_if;
 	unsigned int frag_len = pdata->rx_buffer_len;
+	unsigned int offset = frag_len;
+	struct phytmac_rx_buffer *rx_buffer;
 
 	if (netif_msg_drv(pdata))
 		netdev_info(pdata->ndev, "rx frame %u - %u (len %u)\n",
-			    first_frag, last_frag, len);
+			    first_frag, last_frag, total_len);
 
-	skb = netdev_alloc_skb(pdata->ndev, len);
-	if (!skb) {
+	desc = phytmac_get_rx_desc(queue, first_frag);
+	rx_buffer = phytmac_get_rx_buffer(queue, first_frag, frag_len);
+	hw_if->zero_rx_desc_addr(desc);
+
+	skb = phytmac_build_skb(rx_buffer, frag_len);
+	if (unlikely(!skb)) {
+		netdev_err(pdata->ndev, "rx frame build skb failed\n");
 		pdata->ndev->stats.rx_dropped++;
-		netdev_err(pdata->ndev, "rx frame alloc skb failed\n");
+		queue->stats.rx_dropped++;
+		rx_buffer->pagecnt_bias++;
 		return NULL;
+	}
+
+	phytmac_put_rx_buffer(queue, rx_buffer);
+
+	for (frag = first_frag + 1; ; frag++) {
+		desc = phytmac_get_rx_desc(queue, frag);
+		rx_buffer = phytmac_get_rx_buffer(queue, frag, frag_len);
+		hw_if->zero_rx_desc_addr(desc);
+
+		if (offset + frag_len > total_len) {
+			if (unlikely(frag != last_frag)) {
+				dev_kfree_skb_any(skb);
+				phytmac_put_rx_buffer(queue, rx_buffer);
+				return NULL;
+			}
+			frag_len = total_len - offset;
+		}
+
+		phytmac_add_rx_frag(queue, rx_buffer, skb, frag_len);
+		phytmac_put_rx_buffer(queue, rx_buffer);
+
+		offset += frag_len;
+
+		if (frag == last_frag)
+			break;
 	}
 
 	skb_checksum_none_assert(skb);
@@ -672,34 +958,6 @@ static struct sk_buff *phytmac_rx_frame(struct phytmac_queue *queue,
 	    !(pdata->ndev->flags & IFF_PROMISC) &&
 	    hw_if->rx_checksum(phytmac_get_rx_desc(queue, last_frag)))
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
-
-	skb_put(skb, len);
-
-	for (frag = first_frag; ; frag++) {
-		if (offset + frag_len > len) {
-			if (unlikely(frag != last_frag)) {
-				dev_kfree_skb_any(skb);
-				return NULL;
-			}
-			frag_len = len - offset;
-		}
-
-		desc = phytmac_get_rx_desc(queue, frag);
-		addr = hw_if->get_desc_addr(desc);
-		dma_sync_single_for_cpu(pdata->dev, addr, frag_len,
-					DMA_FROM_DEVICE);
-
-		entry = frag & (pdata->rx_ring_size - 1);
-		skb_copy_to_linear_data_offset(skb, offset, queue->rx_skb[entry]->data, frag_len);
-
-		offset += pdata->rx_buffer_len;
-
-		dma_sync_single_for_device(pdata->dev, addr, frag_len,
-					   DMA_FROM_DEVICE);
-
-		if (frag == last_frag)
-			break;
-	}
 
 	skb->protocol = eth_type_trans(skb, pdata->ndev);
 	if (netif_msg_pktdata(pdata))
@@ -716,10 +974,13 @@ static struct sk_buff *phytmac_rx_mbuffer(struct phytmac_queue *queue)
 	struct sk_buff *skb = NULL;
 	unsigned int rx_tail = 0;
 	int first_frag = -1;
-	int len;
+	unsigned int len;
 
 	for (rx_tail = queue->rx_tail; ; rx_tail++) {
 		desc = phytmac_get_rx_desc(queue, rx_tail);
+		if (!hw_if->rx_complete(desc))
+			return NULL;
+
 		if (hw_if->rx_pkt_start(desc)) {
 			if (first_frag != -1)
 				hw_if->clear_rx_desc(queue, first_frag, rx_tail);
@@ -743,50 +1004,35 @@ static void phytmac_rx_clean(struct phytmac_queue *queue)
 	struct phytmac *pdata = queue->pdata;
 	struct phytmac_hw_if *hw_if = pdata->hw_if;
 	unsigned int index, space;
-	dma_addr_t paddr;
-	struct sk_buff *skb;
-	unsigned int rx_unclean = 0;
+	struct phytmac_rx_buffer *rx_buf_info;
 
 	space = CIRC_SPACE(queue->rx_head, queue->rx_tail,
 			   pdata->rx_ring_size);
 
-	if (space < DEFAULT_RX_DESC_MIN_FREE)
-		return;
-
-	index = queue->rx_head & (pdata->rx_ring_size - 1);
 	while (space > 0) {
-		if (!queue->rx_skb[index]) {
-			skb = netdev_alloc_skb(pdata->ndev, pdata->rx_buffer_len);
-			if (unlikely(!skb)) {
-				netdev_err(pdata->ndev, "rx clean alloc skb failed\n");
-				break;
-			}
+		index = queue->rx_head & (pdata->rx_ring_size - 1);
+		rx_buf_info = &queue->rx_buffer_info[index];
 
-			paddr = dma_map_single(pdata->dev, skb->data,
-					       pdata->rx_buffer_len, DMA_FROM_DEVICE);
-			if (dma_mapping_error(pdata->dev, paddr)) {
-				dev_kfree_skb(skb);
-				break;
-			}
+		if (!phytmac_alloc_mapped_page(pdata, rx_buf_info))
+			break;
+		/* sync the buffer for use by the device */
+		dma_sync_single_range_for_device(pdata->dev, rx_buf_info->addr,
+						 rx_buf_info->page_offset,
+						 pdata->rx_buffer_len,
+						 DMA_FROM_DEVICE);
 
-			queue->rx_skb[index] = skb;
+		hw_if->rx_map(queue, index, rx_buf_info->addr + rx_buf_info->page_offset);
 
-			hw_if->rx_map(queue, index, paddr);
-		}
+		queue->rx_head++;
+		if (queue->rx_head >= pdata->rx_ring_size)
+			queue->rx_head &= (pdata->rx_ring_size - 1);
 
-		index = (index + 1) & (pdata->rx_ring_size - 1);
-		rx_unclean++;
 		space--;
 	}
 
+	queue->rx_next_to_alloc = queue->rx_head;
 	/* make newly descriptor to hardware */
 	wmb();
-	hw_if->rx_clean(queue, rx_unclean);
-	/* make newly descriptor to hardware */
-	wmb();
-	queue->rx_head += rx_unclean;
-	if (queue->rx_head >= pdata->rx_ring_size)
-		queue->rx_head &= (pdata->rx_ring_size - 1);
 }
 
 static int phytmac_rx(struct phytmac_queue *queue, struct napi_struct *napi,
@@ -880,7 +1126,7 @@ static int phytmac_maybe_wake_tx_queue(struct phytmac_queue *queue)
 {
 	struct phytmac *pdata = queue->pdata;
 	int space = CIRC_CNT(queue->tx_tail, queue->tx_head,
-		       pdata->tx_ring_size);
+			     pdata->tx_ring_size);
 
 	return (space <= (3 * pdata->tx_ring_size / 4)) ? 1 : 0;
 }
@@ -1155,7 +1401,7 @@ static unsigned int phytmac_tx_map(struct phytmac *pdata,
 {
 	dma_addr_t mapping;
 	struct phytmac_hw_if *hw_if = pdata->hw_if;
-	unsigned int len, i, tx_tail = queue->tx_tail;
+	unsigned int len, i, tx_tail;
 	struct phytmac_tx_skb *tx_skb = NULL;
 	unsigned int offset, size, count = 0;
 	unsigned int f, nr_frags = skb_shinfo(skb)->nr_frags;
@@ -1249,14 +1495,18 @@ static inline void phytmac_init_ring(struct phytmac *pdata)
 	struct phytmac_hw_if *hw_if = pdata->hw_if;
 	struct phytmac_queue *queue;
 	unsigned int q = 0;
+	int i;
 
 	for (queue = pdata->queues; q < pdata->queues_num; ++q) {
 		queue->tx_head = 0;
 		queue->tx_tail = 0;
 		hw_if->clear_tx_desc(queue);
 
+		for (i = 0; i < pdata->rx_ring_size; i++)
+			hw_if->init_rx_map(queue, i);
 		queue->rx_head = 0;
 		queue->rx_tail = 0;
+		queue->rx_next_to_alloc = 0;
 		phytmac_rx_clean(queue);
 		++queue;
 	}
@@ -1375,7 +1625,7 @@ static const struct phylink_pcs_ops phytmac_pcs_phylink_ops = {
 };
 
 static struct phylink_pcs *phytmac_mac_select_pcs(struct phylink_config *config,
-						  phy_interface_t interface)
+						   phy_interface_t interface)
 {
 	struct phytmac *pdata = netdev_priv(to_net_dev(config->dev));
 
@@ -1391,7 +1641,6 @@ static struct phylink_pcs *phytmac_mac_select_pcs(struct phylink_config *config,
 
 	return &pdata->phylink_pcs;
 }
-
 static void phytmac_mac_config(struct phylink_config *config, unsigned int mode,
 			       const struct phylink_link_state *state)
 {
@@ -1478,6 +1727,9 @@ static void phytmac_mac_link_up(struct phylink_config *config,
 		hw_if->enable_pause(pdata, rx_pause);
 		pdata->pause = rx_pause;
 	}
+
+	pdata->speed = speed;
+	pdata->duplex = duplex;
 
 	phytmac_init_ring(pdata);
 
@@ -1597,11 +1849,12 @@ static void phytmac_validate(struct phylink_config *config,
 	if (state->interface == PHY_INTERFACE_MODE_5GBASER)
 		phylink_set(mask, 5000baseT_Full);
 
-	if (state->interface == PHY_INTERFACE_MODE_1000BASEX ||
-	    state->interface == PHY_INTERFACE_MODE_SGMII ||
+	if (state->interface == PHY_INTERFACE_MODE_1000BASEX)
+		phylink_set(mask, 1000baseX_Full);
+
+	if (state->interface == PHY_INTERFACE_MODE_SGMII ||
 	    phy_interface_mode_is_rgmii(state->interface)) {
 		phylink_set(mask, 1000baseT_Full);
-		phylink_set(mask, 1000baseX_Full);
 		phylink_set(mask, 1000baseT_Half);
 		phylink_set(mask, 10baseT_Half);
 		phylink_set(mask, 10baseT_Full);
@@ -1685,12 +1938,6 @@ static int phytmac_open(struct net_device *ndev)
 
 	hw_if->reset_hw(pdata);
 
-	ret = phytmac_get_mac_address(pdata);
-	if (ret) {
-		netdev_err(ndev, "phytmac get mac address failed\n");
-		goto reset_hw;
-	}
-
 	ret = netif_set_real_num_tx_queues(ndev, pdata->queues_num);
 	if (ret) {
 		netdev_err(ndev, "error setting real tx queue number\n");
@@ -1716,17 +1963,17 @@ static int phytmac_open(struct net_device *ndev)
 		++queue;
 	}
 
-	phytmac_init_ring(pdata);
 	hw_if->init_hw(pdata);
 
 	ret = phytmac_phylink_connect(pdata);
 	if (ret) {
-		netdev_err(ndev, "phylink connet failed,(error %d)\n",
+		netdev_err(ndev, "phylink connect failed,(error %d)\n",
 			   ret);
 		goto reset_hw;
 	}
 
 	phylink_start(pdata->phylink);
+	phytmac_set_bios_wol_enable(pdata, pdata->wol ? 1 : 0);
 
 	netif_tx_start_all_queues(pdata->ndev);
 
@@ -1796,7 +2043,7 @@ static int phytmac_close(struct net_device *ndev)
 static int phytmac_ioctl(struct net_device *dev, struct ifreq *rq, int cmd)
 {
 	struct phytmac *pdata = netdev_priv(dev);
-	int ret;
+	int ret = -EOPNOTSUPP;
 
 	if (!netif_running(dev))
 		return -EINVAL;
@@ -1875,6 +2122,37 @@ static netdev_features_t phytmac_features_check(struct sk_buff *skb,
 			return features & ~NETIF_F_TSO;
 	}
 	return features;
+}
+
+void phytmac_set_bios_wol_enable(struct phytmac *pdata, u32 wol)
+{
+	struct net_device *ndev = pdata->ndev;
+
+	if (ndev->phydev) {
+#ifdef CONFIG_ACPI
+		if (has_acpi_companion(pdata->dev)) {
+			acpi_handle handle = ACPI_HANDLE(pdata->dev);
+
+			if (acpi_has_method(handle, "PWOL")) {
+				union acpi_object args[] = {
+					{ .type = ACPI_TYPE_INTEGER, },
+				};
+				struct acpi_object_list arg_input = {
+					.pointer = args,
+					.count = ARRAY_SIZE(args),
+				};
+				acpi_status status;
+
+				/* Set the input parameters */
+				args[0].integer.value = wol;
+
+				status = acpi_evaluate_object(handle, "PWOL", &arg_input, NULL);
+				if (ACPI_FAILURE(status))
+					netdev_err(ndev, "The PWOL method failed to be executed.\n");
+			}
+		}
+#endif
+	}
 }
 
 int phytmac_reset_ringsize(struct phytmac *pdata, u32 rx_size, u32 tx_size)
@@ -1968,7 +2246,6 @@ static int phytmac_init(struct phytmac *pdata)
 
 	ndev->netdev_ops = &phytmac_netdev_ops;
 	phytmac_set_ethtool_ops(ndev);
-	eth_hw_addr_random(pdata->ndev);
 
 	if (ndev->hw_features & NETIF_F_NTUPLE) {
 		INIT_LIST_HEAD(&pdata->rx_fs_list.list);
@@ -2073,6 +2350,12 @@ int phytmac_drv_probe(struct phytmac *pdata)
 	ret = phytmac_phylink_create(pdata);
 	if (ret) {
 		netdev_err(ndev, "phytmac phylink create failed, error %d\n", ret);
+		goto err_phylink_init;
+	}
+
+	ret = phytmac_get_mac_address(pdata);
+	if (ret) {
+		netdev_err(ndev, "phytmac get mac address failed\n");
 		goto err_phylink_init;
 	}
 
@@ -2241,4 +2524,5 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Phytium Ethernet driver");
 MODULE_AUTHOR("Wenting Song");
 MODULE_ALIAS("platform:phytmac");
+MODULE_VERSION(PHYTMAC_DRIVER_VERSION);
 

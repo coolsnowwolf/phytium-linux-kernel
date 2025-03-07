@@ -4,7 +4,6 @@
  *
  * Copyright (c) 2021-2024 Phytium Technology Co., Ltd.
  */
-
 #include <linux/pwm.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
