@@ -54,7 +54,7 @@ obj-$(CONFIG_I2C_DESIGNWARE_PCI)	+= i2c-designware-pci.o
 i2c-designware-pci-objs := i2c-designware-pcidrv.o
 obj-$(CONFIG_I2C_DIGICOLOR)	+= i2c-digicolor.o
 obj-$(CONFIG_I2C_PHYTIUM_CORE)	+= i2c-phytium-core.o
-i2c-phytium-core-objs := i2c-phytium-common.o i2c-phytium-master.o i2c-phytium-slave.o
+i2c-phytium-core-objs := i2c-phytium-common.o i2c-phytium-mix.o
 obj-$(CONFIG_I2C_PHYTIUM_PCI)	+= i2c-phytium-pci.o
 obj-$(CONFIG_I2C_PHYTIUM_PLATFORM)	+= i2c-phytium-platform.o
 obj-$(CONFIG_I2C_EFM32)		+= i2c-efm32.o
@@ -144,5 +144,6 @@ obj-$(CONFIG_I2C_SIBYTE)	+= i2c-sibyte.o
 obj-$(CONFIG_I2C_XGENE_SLIMPRO) += i2c-xgene-slimpro.o
 obj-$(CONFIG_SCx200_ACB)	+= scx200_acb.o
 obj-$(CONFIG_I2C_FSI)		+= i2c-fsi.o
+obj-$(CONFIG_I2C_V2_PLATFORM) += phytium_i2c_v2/
 
 ccflags-$(CONFIG_I2C_DEBUG_BUS) := -DDEBUG

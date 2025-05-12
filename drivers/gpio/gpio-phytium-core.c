@@ -268,6 +268,8 @@ void phytium_gpio_irq_enable(struct irq_data *d)
 	unsigned long flags;
 	u32 val;
 
+	if (gpio->is_resuming)
+		return;
 	/* Only port A can provide interrupt source */
 	if (irqd_to_hwirq(d) >= gpio->ngpio[0])
 		return;
@@ -310,19 +312,36 @@ void phytium_gpio_irq_handler(struct irq_desc *desc)
 	struct irq_chip *irqchip = irq_desc_get_chip(desc);
 	unsigned long pending;
 	int offset;
+	int index = -1;
+	unsigned int index_flag = 0;
 
 	chained_irq_enter(irqchip, desc);
 
 	pending = readl(gpio->regs + GPIO_INTSTATUS);
+
+	if (gc->irq.num_parents > 1) {
+		for (index = 0 ; index < gc->irq.num_parents; index++) {
+			if (gc->irq.parents[index] == desc->irq_data.irq) {
+				index_flag = 1;
+				break;
+			}
+		}
+		if (index_flag == 0) {
+			pr_err("Can't find index for this gpio interrupt.\n");
+			index = -1;
+		}
+	}
+
 	if (pending) {
 		for_each_set_bit(offset, &pending, gpio->ngpio[0]) {
-			int gpio_irq = irq_find_mapping(gc->irq.domain,
-							offset);
-			generic_handle_irq(gpio_irq);
-
-			if ((irq_get_trigger_type(gpio_irq) &
-			    IRQ_TYPE_SENSE_MASK) == IRQ_TYPE_EDGE_BOTH)
-				phytium_gpio_toggle_trigger(gpio, offset);
+			if (index == -1 || offset == index) {
+				int gpio_irq = irq_find_mapping(gc->irq.domain,
+						offset);
+				generic_handle_irq(gpio_irq);
+				if ((irq_get_trigger_type(gpio_irq) &
+					IRQ_TYPE_SENSE_MASK) == IRQ_TYPE_EDGE_BOTH)
+					phytium_gpio_toggle_trigger(gpio, offset);
+			}
 		}
 	}
 
@@ -348,9 +367,16 @@ EXPORT_SYMBOL_GPL(phytium_gpio_get_direction);
 int
 phytium_gpio_irq_set_affinity(struct irq_data *d, const struct cpumask *mask_val, bool force)
 {
+	int hwirq = irqd_to_hwirq(d);
 	struct gpio_chip *chip_data = irq_data_get_irq_chip_data(d);
-	struct irq_chip *chip = irq_get_chip(chip_data->irq.parent_irq);
-	struct irq_data *data = irq_get_irq_data(chip_data->irq.parent_irq);
+	struct irq_chip *chip;
+	struct irq_data *data;
+
+	if ((chip_data->irq.num_parents) == 1)
+		hwirq = 0;
+
+	chip = irq_get_chip(chip_data->irq.parents[hwirq]);
+	data = irq_get_irq_data(chip_data->irq.parents[hwirq]);
 
 	if (chip && chip->irq_set_affinity)
 		return chip->irq_set_affinity(data, mask_val, force);
