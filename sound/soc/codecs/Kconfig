@@ -637,6 +637,10 @@ config SND_SOC_ISABELLE
 config SND_SOC_LM49453
 	tristate
 
+config SND_SOC_MA1026
+	tristate "Cubiclattice MA1026 CODEC"
+	depends on I2C
+
 config SND_SOC_MAX98088
        tristate
 
@@ -773,6 +777,11 @@ config SND_SOC_PCM512x_SPI
 	depends on SPI_MASTER
 	select SND_SOC_PCM512x
 	select REGMAP_SPI
+
+config SND_SOC_PHYTIUM_CODEC_V2
+	tristate "Phytium Codec V2 driver"
+	help
+	  Select Y if you want to add Phytium codec V2 driver.
 
 config SND_SOC_RL6231
 	tristate
