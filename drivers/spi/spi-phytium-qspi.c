@@ -5,6 +5,7 @@
  * Copyright (c) 2022-2024 Phytium Technology Co., Ltd.
  */
 
+#include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
@@ -20,8 +21,14 @@
 #include <linux/spi/spi-mem.h>
 #include <linux/mtd/spi-nor.h>
 
+#define DRIVER_VERSION	"1.0.2"
+
+#define PHYTIUM_CPU_PART_FTC862		0x862
+
+#define MIDR_PHYTIUM_FTC862 MIDR_CPU_MODEL(ARM_CPU_IMP_PHYTIUM, PHYTIUM_CPU_PART_FTC862)
 
 #define QSPI_FLASH_CAP_REG		0x00
+#define	 QSPI_FLASH_CAP_NUM_SHIFT_NEW	16
 #define  QSPI_FLASH_CAP_NUM_SHIFT	3
 #define  QSPI_FLASH_CAP_NUM_MASK	(0x3 << QSPI_FLASH_CAP_NUM_SHIFT)
 #define  QSPI_FLASH_CAP_CAP_SHIFT	0
@@ -145,6 +152,10 @@
 #define XFER_PROTO_2_2_2		0x5
 #define XFER_PROTO_4_4_4		0x6
 
+#define WR_CFG_NODIR_VALUE		0x5000000
+
+#define QSPI_DEFAULT_CLK		500000000
+
 struct phytium_qspi_flash {
 	u32 cs;
 	u32 clk_div;
@@ -246,6 +257,43 @@ static int phytium_spi_nor_protocol_encode(const struct spi_mem_op *op, u32 *cod
 	else
 		*code = XFER_PROTO_1_1_1;
 
+	return ret;
+}
+
+static int phytium_qspi_flash_capacity_encode_new(u32 size,
+				u32 *cap, int i)
+{
+	int ret = 0;
+
+	switch (size) {
+	case SZ_4M:
+		*cap |= (0x0 << (4 * i));
+		break;
+	case SZ_8M:
+		*cap |= (0x1 << (4 * i));
+		break;
+	case SZ_16M:
+		*cap |= (0x2 << (4 * i));
+		break;
+	case SZ_32M:
+		*cap |= (0x3 << (4 * i));
+		break;
+	case SZ_64M:
+		*cap |= (0x4 << (4 * i));
+		break;
+	case SZ_128M:
+		*cap |= (0x5 << (4 * i));
+		break;
+	case SZ_256M:
+		*cap |= (0x6 << (4 * i));
+		break;
+	case SZ_512M:
+		*cap |= (0x7 << (4 * i));
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
 	return ret;
 }
 
@@ -398,8 +446,8 @@ static int phytium_qspi_exec_op(struct spi_mem *mem,
 
 	if (op->dummy.nbytes) {
 		cmd |= QSPI_CMD_PORT_LATENCY_MASK;
-		cmd |= ((op->dummy.nbytes * 8) / op->dummy.buswidth) <<
-			QSPI_CMD_PORT_LATENCY_SHIFT;
+		cmd |= ((op->dummy.nbytes * 8 - 1) / op->dummy.buswidth) <<
+			QSPI_CMD_PORT_DUMMY_SHIFT;
 	}
 
 	if (op->data.nbytes) {
@@ -620,6 +668,8 @@ static int phytium_qspi_probe(struct platform_device *pdev)
 	int i, ret;
 	struct spi_mem *mem;
 	struct spi_nor *nor;
+	bool new_capacity = false;
+	u32 clk_rate = QSPI_DEFAULT_CLK;
 
 	ctrl = spi_alloc_master(dev, sizeof(*qspi));
 	if (!ctrl)
@@ -656,35 +706,45 @@ static int phytium_qspi_probe(struct platform_device *pdev)
 	}
 	qspi->used_size = 0;
 
-	qspi->clk = devm_clk_get(dev, NULL);
-	if (IS_ERR(qspi->clk)) {
-		ret = PTR_ERR(qspi->clk);
-		goto probe_master_put;
-	}
+	if (dev->of_node) {
+		qspi->clk = devm_clk_get(dev, NULL);
+		if (IS_ERR(qspi->clk)) {
+			ret = PTR_ERR(qspi->clk);
+			goto probe_master_put;
+		}
 
-	qspi->clk_rate = clk_get_rate(qspi->clk);
-	if (!qspi->clk_rate) {
-		ret = -EINVAL;
-		goto probe_master_put;
-	}
+		qspi->clk_rate = clk_get_rate(qspi->clk);
+		if (!qspi->clk_rate) {
+			ret = -EINVAL;
+			goto probe_master_put;
+		}
 
-	pm_runtime_enable(dev);
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		pm_runtime_put_noidle(dev);
-		goto probe_master_put;
-	}
+		pm_runtime_enable(dev);
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			goto probe_master_put;
+		}
 
-	ret = clk_prepare_enable(qspi->clk);
-	if (ret) {
-		dev_err(dev, "Failed to enable PCLK of the controller.\n");
-		goto probe_clk_failed;
+		ret = clk_prepare_enable(qspi->clk);
+		if (ret) {
+			dev_err(dev, "Failed to enable PCLK of the controller.\n");
+			goto probe_clk_failed;
+		}
+	} else if (has_acpi_companion(dev)) {
+		fwnode_property_read_u32(dev->fwnode, "spi-clock", &clk_rate);
+		qspi->clk_rate = clk_rate;
 	}
 
 	qspi->nodirmap = device_property_present(dev, "no-direct-mapping");
 	ctrl->mem_ops = qspi->nodirmap ?
 			&phytium_qspi_mem_ops_nodirmap :
 			&phytium_qspi_mem_ops;
+
+	if ((read_cpuid_id() & MIDR_CPU_MODEL_MASK) == MIDR_PHYTIUM_FTC862) {
+		dev_warn(dev, "capacity register(0x00) is the latest design\n");
+		new_capacity = true;
+	}
 
 	qspi->dev = dev;
 	platform_set_drvdata(pdev, qspi);
@@ -695,7 +755,7 @@ static int phytium_qspi_probe(struct platform_device *pdev)
 		goto probe_setup_failed;
 	}
 
-	if (!qspi->nodirmap) {
+	if (!qspi->nodirmap && qspi->fnum != 0) {
 		/*
 		 * The controller supports direct mapping access only if all
 		 * flashes are of same size.
@@ -713,24 +773,37 @@ static int phytium_qspi_probe(struct platform_device *pdev)
 			}
 		}
 
-		for (i = 1; qspi->fnum > i && i < PHYTIUM_QSPI_MAX_NORCHIP; i++) {
-			if (qspi->flash[i].size != qspi->flash[0].size) {
-				dev_err(dev, "Flashes are of different sizes.\n");
-				ret = -EINVAL;
-				goto probe_setup_failed;
+		if (!new_capacity) {
+			for (i = 1; qspi->fnum > i && i < PHYTIUM_QSPI_MAX_NORCHIP; i++) {
+				if (qspi->flash[i].size != qspi->flash[0].size) {
+					dev_err(dev, "Flashes are of different sizes.\n");
+					ret = -EINVAL;
+					goto probe_setup_failed;
+				}
 			}
+			ret = phytium_qspi_flash_capacity_encode(qspi->flash[0].size,
+					&qspi->flash_cap);
+			if (ret) {
+				dev_err(dev, "Flash size is invalid.\n");
+					goto probe_setup_failed;
+				}
+			qspi->flash_cap |= (qspi->fnum - 1) << QSPI_FLASH_CAP_NUM_SHIFT;
+		} else {
+			for (i = 0; qspi->fnum > i && i < PHYTIUM_QSPI_MAX_NORCHIP; i++) {
+				ret = phytium_qspi_flash_capacity_encode_new(qspi->flash[i].size,
+						&qspi->flash_cap, i);
+				if (ret) {
+					dev_err(dev, "Flash size is invalid.\n");
+					goto probe_setup_failed;
+				}
+			}
+			qspi->flash_cap |= (qspi->fnum - 1) << QSPI_FLASH_CAP_NUM_SHIFT_NEW;
 		}
 
-		ret = phytium_qspi_flash_capacity_encode(qspi->flash[0].size,
-							 &qspi->flash_cap);
-		if (ret) {
-			dev_err(dev, "Flash size is invalid.\n");
-			goto probe_setup_failed;
-		}
-
-		qspi->flash_cap |= qspi->fnum << QSPI_FLASH_CAP_NUM_SHIFT;
 
 		writel_relaxed(qspi->flash_cap, qspi->io_base + QSPI_FLASH_CAP_REG);
+	} else {
+		writel_relaxed(WR_CFG_NODIR_VALUE, qspi->io_base + QSPI_WR_CFG_REG);
 	}
 
 	return 0;
@@ -781,10 +854,14 @@ static int __maybe_unused phytium_qspi_resume(struct device *dev)
 {
 	struct phytium_qspi *qspi = dev_get_drvdata(dev);
 
-	/* set rd_cfg reg, wr_cfg reg and flash_capacity reg after resume */
-	writel_relaxed(qspi->rd_cfg_reg, qspi->io_base + QSPI_RD_CFG_REG);
-	writel_relaxed(qspi->wr_cfg_reg, qspi->io_base + QSPI_WR_CFG_REG);
-	writel_relaxed(qspi->flash_cap, qspi->io_base + QSPI_FLASH_CAP_REG);
+	if (!qspi->nodirmap) {
+		/* set rd_cfg reg and flash_capacity reg after resume */
+		writel_relaxed(qspi->rd_cfg_reg, qspi->io_base + QSPI_RD_CFG_REG);
+		writel_relaxed(qspi->flash_cap, qspi->io_base + QSPI_FLASH_CAP_REG);
+	} else {
+		writel_relaxed(WR_CFG_NODIR_VALUE, qspi->io_base + QSPI_WR_CFG_REG);
+	}
+
 	return pm_runtime_force_resume(dev);
 }
 
@@ -813,3 +890,4 @@ module_platform_driver(phytium_qspi_driver);
 MODULE_AUTHOR("Chen Baozi <chenbaozi@phytium.com.cn>");
 MODULE_DESCRIPTION("Phytium Quad SPI driver");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION(DRIVER_VERSION);

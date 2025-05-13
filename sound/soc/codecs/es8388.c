@@ -28,6 +28,8 @@
 #include <linux/i2c.h>
 #include <linux/regmap.h>
 
+#define ES8388_V1_VERSION "1.0.0"
+
 static const unsigned int rates_12288[] = {
 	8000, 12000, 16000, 24000, 32000, 48000, 96000,
 };
@@ -426,9 +428,14 @@ static const struct snd_soc_dapm_route es8388_dapm_routes[] = {
 
 static int es8388_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
-	return snd_soc_component_update_bits(dai->component, ES8388_DACCONTROL3,
-			ES8388_DACCONTROL3_DACMUTE,
-			mute ? ES8388_DACCONTROL3_DACMUTE : 0);
+	if (direction)
+		return snd_soc_component_update_bits(dai->component, ES8388_ADCCONTROL7,
+				ES8388_ADCCONTROL7_ADC_MUTE,
+				mute ? ES8388_ADCCONTROL7_ADC_MUTE : 0);
+	else
+		return snd_soc_component_update_bits(dai->component, ES8388_DACCONTROL3,
+				ES8388_DACCONTROL3_DACMUTE,
+				mute ? ES8388_DACCONTROL3_DACMUTE : 0);
 }
 
 static int es8388_startup(struct snd_pcm_substream *substream,
@@ -537,6 +544,7 @@ static int es8388_set_sysclk(struct snd_soc_dai *codec_dai,
 		break;
 	case 22579200:
 		mclkdiv2 = 1;
+		fallthrough;
 		/* fallthru */
 	case 11289600:
 		es8388->sysclk_constraints = &constraints_11289;
@@ -544,6 +552,7 @@ static int es8388_set_sysclk(struct snd_soc_dai *codec_dai,
 		break;
 	case 24576000:
 		mclkdiv2 = 1;
+		fallthrough;
 		/* fallthru */
 	case 12288000:
 		es8388->sysclk_constraints = &constraints_12288;
@@ -818,3 +827,4 @@ module_i2c_driver(es8388_i2c_driver);
 MODULE_DESCRIPTION("ASoC ES8388 driver");
 MODULE_AUTHOR("Yiqun Zhang <zhangyiqun@phytium.com.cn>");
 MODULE_LICENSE("GPL");
+MODULE_VERSION(ES8388_V1_VERSION);

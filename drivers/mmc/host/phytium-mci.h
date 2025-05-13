@@ -19,6 +19,8 @@
 /*------------------------------------------------------*/
 /* Common Definition					*/
 /*------------------------------------------------------*/
+#define PHYTIUM_MMC_DRIVER_VERSION "1.0.0"
+
 #define MAX_BD_NUM		128
 #define SD_BLOCK_SIZE		512
 
@@ -104,6 +106,7 @@
 #define MCI_UHS_REG_EXT	0x108 /* the UHS register extension */
 #define MCI_EMMC_DDR_REG	0x10C /* the EMMC DDR reg */
 #define MCI_ENABLE_SHIFT	0x110 /* the enable phase shift reg */
+#define MCI_CLK_DIVIDER	0x114 /* CLK DIVIDER */
 #define MCI_DATA		0x200 /* the data FIFO access */
 
 /* Command register defines */
@@ -132,12 +135,14 @@
 #define MCI_CNTRL_CONTROLLER_RESET	(0x1 << 0) /* RW */
 #define MCI_CNTRL_FIFO_RESET		(0x1 << 1) /* RW */
 #define MCI_CNTRL_DMA_RESET			(0x1 << 2) /* RW */
-#define MCI_CNTRL_RES				(0x1 << 3) /*  */
+#define MCI_CNTRL_DRV_SHIFT_EN		(0x1 << 3) /*  */
 #define MCI_CNTRL_INT_ENABLE		(0x1 << 4) /* RW */
 #define MCI_CNTRL_DMA_ENABLE		(0x1 << 5) /* RW */
 #define MCI_CNTRL_READ_WAIT			(0x1 << 6) /* RW */
 #define MCI_CNTRL_SEND_IRQ_RESPONSE	(0x1 << 7) /* RW */
 #define MCI_CNTRL_ABORT_READ_DATA	(0x1 << 8) /* RW */
+#define MCI_CNTRL_START_BIT_MODE	(0x1 << 9) /* RW */
+#define MCI_CNTRL_CRC_SERIAL_DATA	(0x1 << 10) /* RW */
 #define MCI_CNTRL_ENDIAN			(0x1 << 11) /* RW */
 //#define MCI_CNTRL_CARD_VOLTAGE_A	(0xF << 16) /* RW */
 //#define MCI_CNTRL_CARD_VOLTAGE_B	(0xF << 20) /* RW */
