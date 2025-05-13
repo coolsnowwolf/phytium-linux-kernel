@@ -900,7 +900,6 @@ static void phytium_jpeg_irq_res_change(struct phytium_jpeg_dev *jpeg_dev,
 					ulong delay)
 {
 	dev_info(jpeg_dev->dev, "Source resolution is changed, resetting\n");
-	set_bit(VIDEO_RES_CHANGE, &jpeg_dev->status);
 
 	phytium_jpeg_off(jpeg_dev);
 
@@ -1093,8 +1092,8 @@ static int phytium_jpeg_parser_timer31_irq(struct phytium_jpeg_dev *jpeg_dev)
 		return -ENODEV;
 	}
 
-	ret = devm_request_threaded_irq(dev, irq, NULL, phytium_jpeg_timer31_irq,
-			IRQF_ONESHOT, PHYTIUM_JPEG_NAME, jpeg_dev);
+	ret = devm_request_irq(dev, irq, phytium_jpeg_timer31_irq,
+			IRQF_TIMER, PHYTIUM_JPEG_NAME, jpeg_dev);
 	if (ret < 0)
 		dev_err(dev, "Failed to request timer31 IRQ %d\n", irq);
 
@@ -1117,6 +1116,7 @@ static irqreturn_t phytium_jpeg_timer30_irq(int irq, void *arg)
 	/* call SE to poweroff JPEG Engine */
 	arm_smccc_smc(0xc300fff4, 0x9, 0x2, 0x80000020, 0, 0, 0, 0, &res);
 
+	set_bit(VIDEO_RES_CHANGE, &jpeg_dev->status);
 	/* set JPEG Engine's status is poweroff */
 	set_bit(VIDEO_POWEROFF, &jpeg_dev->status);
 	dev_info(jpeg_dev->dev, "timer30 set jpeg status 0x%lx\n", jpeg_dev->status);
@@ -1136,8 +1136,8 @@ static int phytium_jpeg_parser_timer30_irq(struct phytium_jpeg_dev *jpeg_dev)
 		return -ENODEV;
 	}
 
-	ret = devm_request_threaded_irq(dev, irq, NULL, phytium_jpeg_timer30_irq,
-			IRQF_ONESHOT, PHYTIUM_JPEG_NAME, jpeg_dev);
+	ret = devm_request_irq(dev, irq, phytium_jpeg_timer30_irq,
+			IRQF_TIMER, PHYTIUM_JPEG_NAME, jpeg_dev);
 	if (ret < 0)
 		dev_err(dev, "Failed to request timer30 IRQ %d\n", irq);
 

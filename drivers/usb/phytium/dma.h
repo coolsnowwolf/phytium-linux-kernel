@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 
+/*
+ * Copyright (c) 2022, Phytium Technology Co., Ltd.
+ */
+
 #ifndef __PHYTIUM_DMA_H__
 #define __PHYTIUM_DMA_H__
 
@@ -61,7 +65,7 @@ struct DMA_Trb {
 };
 
 enum DMA_Status {
-	DMA_STATUS_UNKNOW,
+	DMA_STATUS_UNKNOWN,
 	DMA_STATUS_FREE,
 	DMA_STATUS_ABORT,
 	DMA_STATUS_BUSY,

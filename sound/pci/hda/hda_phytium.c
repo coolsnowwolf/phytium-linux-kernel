@@ -65,6 +65,11 @@ static int probe_only[SNDRV_CARDS];
 static int jackpoll_ms[SNDRV_CARDS];
 static int single_cmd = -1;
 static int enable_msi = -1;
+#ifdef CONFIG_PM
+static int power_save = 1;
+#else
+#define power_save	0
+#endif
 #ifdef CONFIG_SND_HDA_INPUT_BEEP
 static bool beep_mode[SNDRV_CARDS] = {[0 ... (SNDRV_CARDS-1)] =
 					CONFIG_SND_HDA_INPUT_BEEP_MODE};
@@ -97,7 +102,17 @@ module_param_array(beep_mode, bool, NULL, 0444);
 MODULE_PARM_DESC(beep_mode, "Select HDA Beep registration mode (0=off, 1=on) (default=1).");
 #endif
 
-#define power_save 0
+#ifdef CONFIG_PM
+static int param_set_xint(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops param_ops_xint = {
+	.set = param_set_xint,
+	.get = param_get_int,
+};
+#define param_check_xint param_check_int
+
+module_param(power_save, xint, 0644);
+MODULE_PARM_DESC(power_save, "Automatic power-saving timeout (in second, 0 = disable).");
+#endif /* CONFIG_PM */
 
 static int align_buffer_size = -1;
 module_param(align_buffer_size, bint, 0644);
@@ -251,37 +266,6 @@ static int azx_position_ok(struct azx *chip, struct azx_dev *azx_dev)
 	azx_dev->core.start_wallclk += wallclk;
 
 	return 1; /* OK, it's fine */
-}
-
-static int hda_ft_dma_configure(struct device *dev)
-{
-	const struct of_device_id *match_of;
-	const struct acpi_device_id *match_acpi;
-
-	if (dev->of_node) {
-		match_of = of_match_device(dev->driver->of_match_table, dev);
-		if (!match_of) {
-			dev_err(dev, "Error DT match data is missing\n");
-			return -ENODEV;
-		}
-		set_dma_ops(dev, NULL);
-		/*
-		 * Because there is no way to transfer to non-coherent dma in
-		 * of_dma_configure if 'dma-coherent' is described in DT,
-		 * use acpi_dma_configure to alloc dma_ops correctly.
-		 */
-		acpi_dma_configure(dev, DEV_DMA_NON_COHERENT);
-	} else if (has_acpi_companion(dev)) {
-		match_acpi = acpi_match_device(dev->driver->acpi_match_table, dev);
-		if (!match_acpi) {
-			dev_err(dev, "Error ACPI match data is missing\n");
-			return -ENODEV;
-		}
-		set_dma_ops(dev, NULL);
-		acpi_dma_configure(dev, DEV_DMA_NON_COHERENT);
-	}
-
-	return 0;
 }
 
 /* The work for pending PCM period updates. */
@@ -446,6 +430,28 @@ static void azx_del_card_list(struct azx *chip)
 	mutex_unlock(&card_list_lock);
 }
 
+/* trigger power-save check at writing parameter */
+static int param_set_xint(const char *val, const struct kernel_param *kp)
+{
+	struct hda_ft *hda;
+	struct azx *chip;
+	int prev = power_save;
+	int ret = param_set_int(val, kp);
+
+	if (ret || prev == power_save)
+		return ret;
+
+	mutex_lock(&card_list_lock);
+	list_for_each_entry(hda, &card_list, list) {
+		chip = &hda->chip;
+		if (!hda->probe_continued || chip->disabled)
+			continue;
+		snd_hda_set_power_save(&chip->bus, power_save * 1000);
+	}
+	mutex_unlock(&card_list_lock);
+	return 0;
+}
+
 #else
 #define azx_add_card_list(chip) /* NOP */
 #define azx_del_card_list(chip) /* NOP */
@@ -508,7 +514,7 @@ static int azx_resume(struct device *dev)
 	snd_hdac_bus_exit_link_reset(bus);
 	usleep_range(1000, 1200);
 
-	azx_init_chip(chip, 0);
+	azx_init_chip(chip, 1);
 
 	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
 
@@ -524,6 +530,7 @@ static int azx_resume(struct device *dev)
 		}
 
 		azx_dev = get_azx_dev(substream);
+		snd_hdac_stream_start(azx_stream(azx_dev), true);
 		hda->substream = NULL;
 	}
 
@@ -848,6 +855,7 @@ static int azx_first_init(struct azx *chip)
 	unsigned int dma_bits = 64;
 
 	struct resource *res;
+	const struct acpi_device_id *match;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	hda->regs = devm_ioremap_resource(hddev, res);
@@ -885,9 +893,15 @@ static int azx_first_init(struct azx *chip)
 			chip->align_buffer_size = 1;
 	}
 
-	err = hda_ft_dma_configure(hddev);
-	if (err < 0)
-		return err;
+	if (has_acpi_companion(hddev)) {
+		match = acpi_match_device(hddev->driver->acpi_match_table, hddev);
+		if (!match) {
+			dev_err(hddev, "Error ACPI match data is missing\n");
+			return -ENODEV;
+		}
+		set_dma_ops(hddev, NULL);
+		acpi_dma_configure(hddev, DEV_DMA_NON_COHERENT);
+	}
 
 	/* allow 64bit DMA address if supported by H/W */
 	if (!(gcap & AZX_GCAP_64OK))
@@ -953,6 +967,51 @@ static const struct hda_controller_ops axi_hda_ops = {
 	.pcm_mmap_prepare = pcm_mmap_prepare,
 	.position_check = azx_position_check,
 	.link_power = azx_ft_link_power,
+};
+
+static ssize_t runtime_status_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct snd_card *card = dev_get_drvdata(dev);
+	struct azx *chip = card->private_data;
+	struct hdac_bus *bus = azx_bus(chip);
+	unsigned int cmd = 0x001f0500;
+	unsigned int res = -1;
+	char *status;
+
+	dev_info(dev, "Inquire codec status!\n");
+	mutex_lock(&bus->cmd_mutex);
+	snd_hdac_bus_send_cmd(bus, cmd);
+	snd_hdac_bus_get_response(bus, 0, &res);
+	mutex_unlock(&bus->cmd_mutex);
+
+	switch (res & 0x3) {
+	case 0x0:
+		status = "D0";
+		break;
+	case 0x1:
+		status = "D1";
+		break;
+	case 0x2:
+		status = "D2";
+		break;
+	case 0x3:
+		status = "D3";
+		break;
+	}
+
+	return sprintf(buf, "%s\n", status);
+}
+
+static DEVICE_ATTR_RO(runtime_status);
+
+static struct attribute *runtime_status_attrs[] = {
+	&dev_attr_runtime_status.attr,
+	NULL,
+};
+
+static const struct attribute_group hda_ft_runtime_status_group = {
+	.attrs = runtime_status_attrs,
 };
 
 static DECLARE_BITMAP(probed_devs, SNDRV_CARDS);
@@ -1050,8 +1109,15 @@ static int azx_probe_continue(struct azx *chip)
 
 	if (azx_has_pm_runtime(chip))
 			pm_runtime_put_noidle(hddev);
+
+	if (sysfs_create_group(&hda->dev->kobj, &hda_ft_runtime_status_group)) {
+		dev_warn(hda->dev, "failed create sysfs\n");
+		goto err_sysfs;
+	}
 	return err;
 
+err_sysfs:
+	sysfs_remove_group(&hda->dev->kobj, &hda_ft_runtime_status_group);
 out_free:
 	if (bus->irq >= 0) {
 		free_irq(bus->irq, (void *)chip);
@@ -1071,6 +1137,7 @@ static int hda_ft_remove(struct platform_device *pdev)
 		chip = card->private_data;
 		hda = container_of(chip, struct hda_ft, chip);
 		cancel_work_sync(&hda->probe_work);
+		sysfs_remove_group(&hda->dev->kobj, &hda_ft_runtime_status_group);
 		clear_bit(chip->dev_index, probed_devs);
 
 		snd_card_free(card);
