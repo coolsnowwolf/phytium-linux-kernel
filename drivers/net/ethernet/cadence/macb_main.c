@@ -84,7 +84,7 @@ struct sifive_fu540_macb_mgmt {
 #define GEM_MAX_TX_LEN		(unsigned int)(0x3FC0)
 
 #define GEM_MTU_MIN_SIZE	ETH_MIN_MTU
-#define MACB_NETIF_LSO		NETIF_F_TSO
+#define MACB_NETIF_LSO		(NETIF_F_TSO | NETIF_F_TSO6)
 
 #define MACB_WOL_HAS_MAGIC_PACKET	(0x1 << 0)
 #define MACB_WOL_ENABLED		(0x1 << 1)
@@ -1073,6 +1073,9 @@ static void macb_mac_link_up(struct phylink_config *config,
 			return;
 		}
 	}
+
+	bp->speed = speed;
+	bp->duplex = duplex;
 
 	netif_tx_wake_all_queues(ndev);
 }
@@ -3620,8 +3623,13 @@ static int macb_get_link_ksettings(struct net_device *netdev,
 							supported);
 		ethtool_convert_legacy_u32_to_link_mode(kset->link_modes.advertising,
 							advertising);
-		kset->base.speed = bp->speed;
-		kset->base.duplex = bp->duplex;
+		if (netif_carrier_ok(netdev)) {
+			kset->base.speed = bp->speed;
+			kset->base.duplex = bp->duplex;
+		} else {
+			kset->base.speed = SPEED_UNKNOWN;
+			kset->base.duplex = DUPLEX_UNKNOWN;
+		}
 	} else {
 		phylink_ethtool_ksettings_get(bp->phylink, kset);
 	}
