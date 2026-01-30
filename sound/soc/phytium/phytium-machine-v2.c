@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- *  Copyright (c) 2024, Phytium Techonology Co., Ltd.
+ *  Copyright (c) 2023-2024, Phytium Techonology Co., Ltd.
  */
 
 #include <linux/module.h>
@@ -43,13 +43,13 @@ static const struct snd_soc_dapm_route phyt_machine_audio_map[] = {
 static struct snd_soc_dai_link phyt_machine_dai[] = {
 	{
 		.name = "PHYTIUM HIFI V2",
+		.id = 0,
 		.stream_name = "PHYTIUM HIFI V2",
 		.dai_fmt = PMDK_DAI_FMT,
 		.cpu_dai_name = "phytium-i2s-v2",
 		.codec_dai_name = "phytium-hifi-v2",
 		.platform_name = "snd-soc-dummy",
 		.codec_name = "PHYT1002:00",
-		.nonatomic = true
 	},
 };
 

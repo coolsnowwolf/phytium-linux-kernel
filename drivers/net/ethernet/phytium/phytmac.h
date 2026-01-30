@@ -14,9 +14,10 @@
 #include <linux/etherdevice.h>
 #include <net/xdp.h>
 
-#define PHYTMAC_DRV_NAME		"phytium-mac"
+#define PHYTMAC_PCI_DRV_NAME		"phytmac_pci"
+#define PHYTMAC_PLAT_DRV_NAME		"phytmac_platform"
 #define PHYTMAC_DRV_DESC		"PHYTIUM Ethernet Driver"
-#define PHYTMAC_DRIVER_VERSION		"1.0.44"
+#define PHYTMAC_DRIVER_VERSION		"1.0.53"
 #define PHYTMAC_DEFAULT_MSG_ENABLE	  \
 		(NETIF_MSG_DRV		| \
 		NETIF_MSG_PROBE	| \
@@ -508,6 +509,7 @@ struct phytmac {
 	spinlock_t			rx_fs_lock;
 	unsigned int			max_rx_fs;
 	u32						version;
+	char				fw_version[32];
 };
 
 /* phytmac_desc_unused - calculate if we have unused descriptors */
@@ -659,7 +661,7 @@ struct phytmac_hw_if {
 #define PHYTMAC_TIMEOUT	1000000000 /* in usecs */
 
 #define PHYTMAC_GFP_FLAGS \
-	(GFP_ATOMIC | __GFP_NOWARN | GFP_DMA | __GFP_DMA32)
+	(GFP_ATOMIC | __GFP_NOWARN | __GFP_DMA32)
 #define PHYTMAC_RX_DMA_ATTR \
 	(DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
 #define PHYTMAC_SKB_PAD		(NET_SKB_PAD)

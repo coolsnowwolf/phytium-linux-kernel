@@ -15,6 +15,14 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 
+#ifdef CONFIG_PHYTIUM_PIO
+#include "../drivers/bus/phytium_pio.h"
+#endif
+
+__weak bool check_cpu_type(void)
+{
+	return false;
+}
 /* The unique hardware address list */
 static LIST_HEAD(io_range_list);
 static DEFINE_MUTEX(io_range_mutex);
@@ -153,7 +161,7 @@ static struct logic_pio_hwaddr *find_io_range(unsigned long pio)
 	}
 	rcu_read_unlock();
 
-	if (!found_range)
+	if (!found_range && !check_cpu_type())
 		pr_err("PIO entry token 0x%lx invalid\n", pio);
 
 	return found_range;
@@ -235,6 +243,8 @@ type logic_in##bw(unsigned long addr)					\
 {									\
 	type ret = (type)~0;						\
 									\
+	if (check_cpu_type() == true)					\
+		addr += MMIO_UPPER_LIMIT;				\
 	if (addr < MMIO_UPPER_LIMIT) {					\
 		ret = read##bw(PCI_IOBASE + addr);			\
 	} else if (addr >= MMIO_UPPER_LIMIT && addr < IO_SPACE_LIMIT) { \
@@ -243,14 +253,20 @@ type logic_in##bw(unsigned long addr)					\
 		if (entry && entry->ops)				\
 			ret = entry->ops->in(entry->hostdata,		\
 					addr, sizeof(type));		\
-		else							\
-			WARN_ON_ONCE(1);				\
+		else {							\
+			if (check_cpu_type() == true)			\
+				ret = 1;				\
+			else						\
+				WARN_ON_ONCE(1);			\
+		}							\
 	}								\
 	return ret;							\
 }									\
 									\
 void logic_out##bw(type value, unsigned long addr)			\
 {									\
+	if (check_cpu_type() == true)					\
+		addr += MMIO_UPPER_LIMIT;				\
 	if (addr < MMIO_UPPER_LIMIT) {					\
 		write##bw(value, PCI_IOBASE + addr);			\
 	} else if (addr >= MMIO_UPPER_LIMIT && addr < IO_SPACE_LIMIT) {	\
@@ -260,7 +276,8 @@ void logic_out##bw(type value, unsigned long addr)			\
 			entry->ops->out(entry->hostdata,		\
 					addr, value, sizeof(type));	\
 		else							\
-			WARN_ON_ONCE(1);				\
+			if (!check_cpu_type())				\
+				WARN_ON_ONCE(1);			\
 	}								\
 }									\
 									\

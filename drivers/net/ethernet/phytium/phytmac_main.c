@@ -711,7 +711,8 @@ static bool phytmac_alloc_mapped_page(struct phytmac *pdata,
 	bi->addr = dma;
 	bi->page = page;
 	bi->page_offset = PHYTMAC_SKB_PAD;
-	bi->pagecnt_bias = 1;
+	page_ref_add(page, USHRT_MAX - 1);
+	bi->pagecnt_bias = USHRT_MAX;
 
 	return true;
 }
@@ -746,8 +747,8 @@ static bool phytmac_can_reuse_rx_page(struct phytmac_rx_buffer *rx_buffer)
 	 * the pagecnt_bias and page count so that we fully restock the
 	 * number of references the driver holds.
 	 */
-	if (unlikely(!pagecnt_bias)) {
-		page_ref_add(page, USHRT_MAX);
+	if (unlikely(pagecnt_bias == 1)) {
+		page_ref_add(page, USHRT_MAX - 1);
 		rx_buffer->pagecnt_bias = USHRT_MAX;
 	}
 
@@ -1100,7 +1101,7 @@ static struct sk_buff *phytmac_rx_mbuffer(struct phytmac_queue *queue)
 	for (rx_tail = queue->rx_tail; ; rx_tail++) {
 		desc = phytmac_get_rx_desc(queue, rx_tail);
 		if (!hw_if->rx_complete(desc))
-			return NULL;
+			return ERR_PTR(-EAGAIN);
 
 		if (hw_if->rx_pkt_start(desc)) {
 			if (first_frag != -1)
@@ -1187,6 +1188,9 @@ static int phytmac_rx(struct phytmac_queue *queue, struct napi_struct *napi,
 			if (pdata->xdp_prog)
 				netdev_warn(pdata->ndev, "xdp does not support multiple buffers!!\n");
 			skb = phytmac_rx_mbuffer(queue);
+			if (PTR_ERR(skb) == -EAGAIN) {
+				break;
+			}
 		}
 
 		if (!skb) {
@@ -2624,6 +2628,16 @@ void phytmac_default_config(struct phytmac *pdata)
 		ndev->max_mtu = ETH_DATA_LEN;
 
 	ndev->features = ndev->hw_features;
+
+	switch (pdata->version) {
+	case VERSION_V3:
+		strscpy(pdata->fw_version, "MAC_FTM300", sizeof(pdata->fw_version));
+		break;
+
+	default:
+		strscpy(pdata->fw_version, "", sizeof(pdata->fw_version));
+		break;
+	}
 }
 
 static void phytmac_ncsi_handler(struct ncsi_dev *nd)
@@ -2775,8 +2789,8 @@ int phytmac_drv_suspend(struct phytmac *pdata)
 		rtnl_unlock();
 		spin_lock_irqsave(&pdata->lock, flags);
 		hw_if->reset_hw(pdata);
-		hw_if->poweron(pdata, PHYTMAC_POWEROFF);
 		spin_unlock_irqrestore(&pdata->lock, flags);
+		hw_if->poweron(pdata, PHYTMAC_POWEROFF);
 	}
 
 	return 0;

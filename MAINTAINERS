@@ -1850,6 +1850,7 @@ M:	Chen Baozi <chenbaozi@phytium.com.cn>
 S:	Maintained
 W:	https://www.phytium.com.cn
 F:	arch/arm64/boot/dts/phytium/*
+F:	arch/arm64/include/asm/phytium_cputype.h
 F:	arch/arm64/include/asm/ras.h
 F:	arch/arm64/kernel/ras.c
 F:	arch/arm/include/asm/kvm_ras.h
@@ -1889,6 +1890,7 @@ F:	Documentation/devicetree/bindings/sound/phytium,i2s-2.0.txt
 F:	Documentation/devicetree/bindings/sound/phytium-i2s.txt
 F:	Documentation/devicetree/bindings/spi/spi-phytium.txt
 F:	Documentation/devicetree/bindings/spi/spi-v2-phytium.txt
+F:	Documentation/devicetree/bindings/usb/phytium,usb2-2.0.yaml
 F:	Documentation/devicetree/bindings/w1/phytium-w1.txt
 F:	drivers/char/hw_random/phytium-rng.c
 F:	drivers/char/ipmi/bt_bmc_phytium.c
@@ -1926,6 +1928,7 @@ F:	drivers/net/can/phytium/*
 F:	drivers/net/ethernet/phytium/*
 F:	drivers/pci/controller/pcie-phytium*
 F:	drivers/perf/phytium/*
+F:	drivers/perf/phytium/phytium_dmu_pmu_pd2408.c
 F:	drivers/perf/phytium/phytium_pcie_pmu.c
 F:	drivers/pwm/pwm-phytium.c
 F:	drivers/reset/reset-phytium.c
@@ -1937,10 +1940,22 @@ F:	drivers/spi/spi-phytium-plat-v2.c
 F:	drivers/tty/serial/phytium-uart.c
 F:	drivers/tty/serial/phytium-uart-v2.c
 F:	drivers/usb/phytium/*
+F:	drivers/usb/phytium_usb_v2/*
 F:	drivers/w1/masters/phytium_w1.c
 F:	sound/pci/hda/hda_phytium.*
 F:	sound/soc/codec/phytium-codec-v2*
 F:	sound/soc/phytium/*
+F:	include/linux/pswiotlb.h
+F:	include/trace/events/pswiotlb.h
+F:	kernel/dma/Kconfig
+F:	kernel/dma/Makefile
+F:	kernel/dma/phytium/Kconfig
+F:	kernel/dma/phytium/Makefile
+F:	kernel/dma/phytium/pswiotlb-direct.c
+F:	kernel/dma/phytium/pswiotlb-dma.h
+F:	kernel/dma/phytium/pswiotlb-iommu.c
+F:	kernel/dma/phytium/pswiotlb-mapping.c
+F:	kernel/dma/phytium/pswiotlb.c
 
 ARM/PLEB SUPPORT
 M:	Peter Chubb <pleb@gelato.unsw.edu.au>

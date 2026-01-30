@@ -28,27 +28,27 @@
 #include <asm/memory.h>
 #include "spi-phytium.h"
 
-#ifdef CONFIG_SPI_V2_SHOW_MSG
+#define SPI_SHOW_MSG_DEBUG 0
+
 void spi_phytium_show_msg(struct msg *info)
 {
-	pr_err("module:0x%4x, cmd:0x%04x, sub:0x%04x\n",
-			info->seq, info->cmd_id, info->cmd_subid);
+	if (SPI_SHOW_MSG_DEBUG) {
+		pr_err("module:0x%4x, cmd:0x%04x, sub:0x%04x\n",
+				info->seq, info->cmd_id, info->cmd_subid);
 
-	pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[0],
-			info->data[1], info->data[2], info->data[3]);
+		pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[0],
+				info->data[1], info->data[2], info->data[3]);
 
-	pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[4],
-			info->data[5], info->data[6], info->data[7]);
+		pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[4],
+				info->data[5], info->data[6], info->data[7]);
 
-	pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[8],
-			info->data[9], info->data[10], info->data[11]);
+		pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[8],
+				info->data[9], info->data[10], info->data[11]);
 
-	pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[12],
-			info->data[13], info->data[14], info->data[15]);
+		pr_err("0x%02x 0x%02x 0x%02x 0x%02x", info->data[12],
+				info->data[13], info->data[14], info->data[15]);
+	}
 }
-#else
-void spi_phytium_show_msg(struct msg *info) { }
-#endif
 
 void *memcpy_byte(void *_dest, const void *_src, size_t sz)
 {
@@ -102,16 +102,23 @@ int spi_phytium_print_status(struct phytium_spi *fts, u8 status0,
 		break;
 	}
 
+	if (fts->debug_enabled)
+		fts->handle_debug_err(fts);
+
 	return -1;
 }
 
 int spi_phytium_check_result(struct phytium_spi *fts)
 {
-	unsigned long long ms = 300000;
+	unsigned long long ms = 20000;
 	struct msg *msg = (struct msg *)fts->tx_shmem_addr;
 
+	if (fts->flash_erase == 2)
+		ms = 200000;
+
 	reinit_completion(&fts->cmd_completion);
-	ms = wait_for_completion_timeout(&fts->cmd_completion, msecs_to_jiffies(ms));
+	phytium_write_regfile(fts, SPI_REGFILE_AP2RV_INTR_STATE, 0x10);
+	ms = wait_for_completion_interruptible_timeout(&fts->cmd_completion, msecs_to_jiffies(ms));
 
 	if (ms == 0) {
 		dev_err(&fts->master->dev, "SPI controller timed out\n");
@@ -126,7 +133,6 @@ int spi_phytium_set(struct phytium_spi *fts)
 	int ret;
 
 	spi_phytium_show_msg(fts->msg);
-	phytium_write_regfile(fts, SPI_REGFILE_AP2RV_INTR_STATE, 0x10);
 	ret = spi_phytium_check_result(fts);
 
 	return ret;
@@ -139,7 +145,6 @@ void spi_phytium_default(struct phytium_spi *fts)
 	fts->msg->cmd_id = PHYTSPI_MSG_CMD_DEFAULT;
 
 	spi_phytium_show_msg(fts->msg);
-	phytium_write_regfile(fts, SPI_REGFILE_AP2RV_INTR_STATE, 0x10);
 	spi_phytium_check_result(fts);
 }
 EXPORT_SYMBOL_GPL(spi_phytium_default);
@@ -157,7 +162,6 @@ void spi_phytium_set_cmd8(struct phytium_spi *fts, u16 sub_cmd,
 	spi_phytium_set_subid(fts, sub_cmd);
 	fts->msg->data[0] = data;
 	spi_phytium_show_msg(fts->msg);
-	phytium_write_regfile(fts, SPI_REGFILE_AP2RV_INTR_STATE, 0x10);
 	spi_phytium_check_result(fts);
 }
 EXPORT_SYMBOL_GPL(spi_phytium_set_cmd8);
@@ -171,7 +175,6 @@ void spi_phytium_set_cmd16(struct phytium_spi *fts, u16 sub_cmd,
 	spi_phytium_set_subid(fts, sub_cmd);
 	*cp_data = data;
 	spi_phytium_show_msg(fts->msg);
-	phytium_write_regfile(fts, SPI_REGFILE_AP2RV_INTR_STATE, 0x10);
 	spi_phytium_check_result(fts);
 }
 EXPORT_SYMBOL_GPL(spi_phytium_set_cmd16);
@@ -185,7 +188,6 @@ void spi_phytium_set_cmd32(struct phytium_spi *fts, u16 sub_cmd,
 	spi_phytium_set_subid(fts, sub_cmd);
 	*cp_data = data;
 	spi_phytium_show_msg(fts->msg);
-	phytium_write_regfile(fts, SPI_REGFILE_AP2RV_INTR_STATE, 0x10);
 	spi_phytium_check_result(fts);
 }
 EXPORT_SYMBOL_GPL(spi_phytium_set_cmd32);
