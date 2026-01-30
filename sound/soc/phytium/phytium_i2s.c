@@ -524,8 +524,7 @@ static struct snd_soc_dai_driver phytium_i2s_dai = {
 		.formats = SNDRV_PCM_FMTBIT_S8 |
 			   SNDRV_PCM_FMTBIT_S16_LE |
 			   SNDRV_PCM_FMTBIT_S20_LE |
-			   SNDRV_PCM_FMTBIT_S24_LE |
-			   SNDRV_PCM_FMTBIT_S32_LE,
+			   SNDRV_PCM_FMTBIT_S24_LE,
 	},
 	.capture = {
 		.stream_name = "i2s-Capture",
@@ -544,7 +543,7 @@ static struct snd_soc_dai_driver phytium_i2s_dai = {
 	.symmetric_rates = 1,
 };
 
-static const struct snd_pcm_hardware phytium_pcm_hardware = {
+static struct snd_pcm_hardware phytium_pcm_hardware = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
 		SNDRV_PCM_INFO_MMAP |
 		SNDRV_PCM_INFO_MMAP_VALID |
@@ -558,8 +557,7 @@ static const struct snd_pcm_hardware phytium_pcm_hardware = {
 	.formats = (SNDRV_PCM_FMTBIT_S8 |
 		SNDRV_PCM_FMTBIT_S16_LE |
 		SNDRV_PCM_FMTBIT_S20_LE |
-		SNDRV_PCM_FMTBIT_S24_LE |
-		SNDRV_PCM_FMTBIT_S32_LE),
+		SNDRV_PCM_FMTBIT_S24_LE ),
 	.channels_min = 2,
 	.channels_max = 2,
 	.buffer_bytes_max = 4096*16,
@@ -630,6 +628,9 @@ static int phytium_pcm_open(struct snd_pcm_substream *substream)
 	azx_dev = azx_assign_device(chip, substream);
 	if (azx_dev == NULL)
 		return -EBUSY;
+
+	if (!dev->i2s_dp)
+		phytium_pcm_hardware.formats |= SNDRV_PCM_FMTBIT_S32_LE;
 
 	snd_soc_set_runtime_hwparams(substream, &phytium_pcm_hardware);
 	snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
@@ -1455,6 +1456,7 @@ static int phytium_i2s_probe(struct platform_device *pdev)
 	int err, ret;
 	int card_num = 1;
 	bool schedule_probe;
+	struct fwnode_handle *np;
 
 	i2s = devm_kzalloc(&pdev->dev, sizeof(*i2s), GFP_KERNEL);
 	if (!i2s)
@@ -1512,25 +1514,39 @@ static int phytium_i2s_probe(struct platform_device *pdev)
 		i2s->pdev = pdata->dev;
 		i2s->clk_base = pdata->clk_base;
 		i2s->pcie = 1;
-	} else {
-		device_property_read_string(&pdev->dev, "dai-name", &dai_drv->name);
+	} else if (pdev->dev.of_node) {
+		ret = device_property_read_string(&pdev->dev, "dai-name", &dai_drv->name);
+		if (ret < 0) {
+			dev_err(&pdev->dev, "missing dai-name property from device tree\n");
+			goto failed_get_dai_name;
+		}
+		i2s->pdev = &pdev->dev;
+		clk = devm_clk_get(&pdev->dev, NULL);
+		i2s->clk_base = clk_get_rate(clk);
+	} else if (has_acpi_companion(&pdev->dev)) {
+		np = dev_fwnode(&(pdev->dev));
+		ret = fwnode_property_read_string(np, "dai-name", &dai_drv->name);
 		if (ret < 0) {
 			dev_err(&pdev->dev, "missing dai-name property\n");
 			goto failed_get_dai_name;
 		}
 		i2s->pdev = &pdev->dev;
-		if ((&pdev->dev)->of_node) {
-			clk = devm_clk_get(&pdev->dev, NULL);
-			i2s->clk_base = clk_get_rate(clk);
-		}
-		else if (has_acpi_companion(&pdev->dev)) {
-			ret = device_property_read_u32(&pdev->dev, "i2s_clk", &i2s->clk_base);
-			if (ret < 0) {
-				dev_info(&pdev->dev, "missing i2s_clk property from acpi, use default value\n");
-				i2s->clk_base = 600000000;
-			}
+		ret = fwnode_property_read_u32(np, "i2s_clk", &i2s->clk_base);
+		if (ret < 0) {
+			dev_err(&pdev->dev, "missing i2s_clk property from acpi\n");
+
+			goto failed_get_dai_name;
 		}
 	}
+
+	if (strstr(dai_drv->name, "dp"))
+		i2s->i2s_dp = 1;
+	else
+		i2s->i2s_dp = 0;
+
+	if (!i2s->i2s_dp)
+		dai_drv->playback.formats |= SNDRV_PCM_FMTBIT_S32_LE;
+
 	ret = devm_snd_soc_register_component(&pdev->dev, &phytium_i2s_component,
 						 dai_drv, 1);
 	if (ret != 0)

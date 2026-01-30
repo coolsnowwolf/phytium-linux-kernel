@@ -24,6 +24,7 @@
 #include <linux/smp.h>
 #include <linux/types.h>
 #include <linux/version.h>
+#include <linux/arm-smccc.h>
 
 #include <asm/cputype.h>
 #include <asm/local64.h>
@@ -32,7 +33,7 @@
 #define pr_fmt(fmt) "phytium_ddr_pmu: " fmt
 
 #define PHYTIUM_DDR_MAX_COUNTERS 8
-#define DDR_PERF_DRIVER_VERSION "1.3.0"
+#define DDR_PERF_DRIVER_VERSION "1.3.3"
 
 #define DDR_START_TIMER		0x000
 #define DDR_STOP_TIMER		0x004
@@ -57,6 +58,8 @@
 #define DDR_DATA_WIDTH		0xe04
 
 #define DDR_PMU_OFL_STOP_TYPE_VAL 0x10
+
+#define PBFVER_FUNC_ID		0x82000001
 
 #define to_phytium_ddr_pmu(p) (container_of(p, struct phytium_ddr_pmu, pmu))
 
@@ -153,13 +156,13 @@ static const struct attribute_group phytium_ddr_pmu_format_group = {
 };
 
 static struct attribute *phytium_ddr_pmu_events_attr[] = {
-	PHYTIUM_DDR_PMU_EVENT_ATTR(cycles, 0x00),
+	PHYTIUM_DDR_PMU_EVENT_ATTR(ddr_cycles, 0x00),
 	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq, 0x01),
 	PHYTIUM_DDR_PMU_EVENT_ATTR(rxdat, 0x02),
 	PHYTIUM_DDR_PMU_EVENT_ATTR(txdat, 0x03),
-	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq_RNS, 0x04),
-	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq_WNSP, 0x05),
-	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq_WNSF, 0x06),
+	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq_rns, 0x04),
+	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq_wnsp, 0x05),
+	PHYTIUM_DDR_PMU_EVENT_ATTR(rxreq_wnsf, 0x06),
 	PHYTIUM_DDR_PMU_EVENT_ATTR(bandwidth, 0x07),
 	NULL,
 };
@@ -471,6 +474,29 @@ static irqreturn_t phytium_ddr_pmu_overflow_handler(int irq, void *dev_id)
 	return IRQ_NONE;
 }
 
+static int phytium_verify_pbf_version(struct platform_device *pdev)
+{
+	struct arm_smccc_res res;
+	unsigned long major_ver, minor_ver;
+
+	arm_smccc_smc(PBFVER_FUNC_ID, 0, 0, 0, 0, 0, 0, 0, &res);
+	if (res.a0 <= 0) {
+		dev_warn(&pdev->dev, "Can not recognize PBF Firmware version!\n");
+		return -EINVAL;
+	}
+
+	minor_ver = res.a0 & 0xFFFF;
+	major_ver = (res.a0 >> 16) & 0xFFFF;
+
+	if (major_ver < 1 || (major_ver == 1 && minor_ver < 20)) {
+		dev_err(&pdev->dev,
+			"Driver load failed, Please upgrade PBF Firmware version to 1.20 or later!\n");
+	return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int phytium_ddr_pmu_version(struct platform_device *pdev,
 		struct phytium_ddr_pmu *ddr_pmu)
 {
@@ -586,6 +612,12 @@ static int phytium_ddr_pmu_dev_probe(struct platform_device *pdev,
 	ret = phytium_ddr_pmu_version(pdev, ddr_pmu);
 	if (ret)
 		return ret;
+
+	if (ddr_pmu->ver == DDRV1P0) {
+		ret = phytium_verify_pbf_version(pdev);
+		if (ret)
+			return ret;
+	}
 
 	ret = phytium_ddr_pmu_init_data(pdev, ddr_pmu);
 	if (ret)

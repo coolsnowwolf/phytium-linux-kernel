@@ -381,8 +381,13 @@ static int phytmac_get_link_ksettings(struct net_device *ndev,
 	if (!ndev->phydev) {
 		kset->base.port = PORT_FIBRE;
 		kset->base.transceiver = XCVR_INTERNAL;
-		kset->base.duplex = pdata->duplex;
-		kset->base.speed = pdata->speed;
+		if (netif_carrier_ok(ndev)) {
+			kset->base.duplex = pdata->duplex;
+			kset->base.speed = pdata->speed;
+		} else {
+			kset->base.duplex = DUPLEX_UNKNOWN;
+			kset->base.speed = SPEED_UNKNOWN;
+		}
 
 		if (pdata->phy_interface == PHY_INTERFACE_MODE_USXGMII) {
 			supported = SUPPORTED_10000baseT_Full
@@ -502,13 +507,16 @@ static void phytmac_get_drvinfo(struct net_device *ndev, struct ethtool_drvinfo 
 {
 	struct phytmac *pdata = netdev_priv(ndev);
 
-	strncpy(drvinfo->driver, PHYTMAC_DRV_NAME, sizeof(drvinfo->driver));
 	strncpy(drvinfo->version, PHYTMAC_DRIVER_VERSION, sizeof(drvinfo->version));
+	strscpy(drvinfo->fw_version, pdata->fw_version, sizeof(drvinfo->fw_version));
 
-	if (pdata->platdev)
+	if (pdata->platdev) {
+		strscpy(drvinfo->driver, PHYTMAC_PLAT_DRV_NAME, sizeof(drvinfo->driver));
 		strncpy(drvinfo->bus_info, pdata->platdev->name, sizeof(drvinfo->bus_info));
-	else if (pdata->pcidev)
+	} else if (pdata->pcidev) {
+		strscpy(drvinfo->driver, PHYTMAC_PCI_DRV_NAME, sizeof(drvinfo->driver));
 		strncpy(drvinfo->bus_info, pci_name(pdata->pcidev), sizeof(drvinfo->bus_info));
+	}
 }
 
 static const struct ethtool_ops phytmac_ethtool_ops = {

@@ -29,10 +29,25 @@
 #include <linux/vmalloc.h>
 #include <linux/swiotlb.h>
 #include <linux/pci.h>
+#ifdef CONFIG_PSWIOTLB
+#include <linux/pswiotlb.h>
+#endif
 
 #include <asm/cacheflush.h>
 
 static int swiotlb __ro_after_init;
+
+void arch_sync_dma_for_device(phys_addr_t paddr, size_t size,
+		enum dma_data_direction dir)
+{
+	__dma_map_area(phys_to_virt(paddr), size, dir);
+}
+
+void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size,
+		enum dma_data_direction dir)
+{
+	__dma_unmap_area(phys_to_virt(paddr), size, dir);
+}
 
 static pgprot_t __get_dma_pgprot(unsigned long attrs, pgprot_t prot,
 				 bool coherent)
@@ -177,6 +192,7 @@ static void __swiotlb_unmap_page(struct device *dev, dma_addr_t dev_addr,
 	if (!is_device_dma_coherent(dev) &&
 	    (attrs & DMA_ATTR_SKIP_CPU_SYNC) == 0)
 		__dma_unmap_area(phys_to_virt(dma_to_phys(dev, dev_addr)), size, dir);
+
 	swiotlb_unmap_page(dev, dev_addr, size, dir, attrs);
 }
 
@@ -219,6 +235,7 @@ static void __swiotlb_sync_single_for_cpu(struct device *dev,
 {
 	if (!is_device_dma_coherent(dev))
 		__dma_unmap_area(phys_to_virt(dma_to_phys(dev, dev_addr)), size, dir);
+
 	swiotlb_sync_single_for_cpu(dev, dev_addr, size, dir);
 }
 
@@ -746,8 +763,8 @@ static dma_addr_t __iommu_map_page(struct device *dev, struct page *page,
 {
 	bool coherent = is_device_dma_coherent(dev);
 	int prot = dma_info_to_prot(dir, coherent, attrs);
-	dma_addr_t dev_addr = iommu_dma_map_page(dev, page, offset, size, prot);
 
+	dma_addr_t dev_addr = iommu_dma_map_page(dev, page, offset, size, prot);
 	if (!iommu_dma_mapping_error(dev, dev_addr) &&
 	    (attrs & DMA_ATTR_SKIP_CPU_SYNC) == 0)
 		__iommu_sync_single_for_device(dev, dev_addr, size, dir);
@@ -893,6 +910,10 @@ void arch_setup_dma_ops(struct device *dev, u64 dma_base, u64 size,
 
 	dev->archdata.dma_coherent = coherent;
 	__iommu_setup_dma_ops(dev, dma_base, size, iommu);
+
+#ifdef CONFIG_PSWIOTLB
+	pswiotlb_setup_dma_ops(dev, dma_base, size, iommu);
+#endif
 
 #ifdef CONFIG_XEN
 	if (xen_initial_domain()) {

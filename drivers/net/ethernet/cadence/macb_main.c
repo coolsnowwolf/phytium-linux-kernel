@@ -78,7 +78,7 @@
 #define GEM_MAX_TX_LEN		(unsigned int)(0x3FC0)
 
 #define GEM_MTU_MIN_SIZE	ETH_MIN_MTU
-#define MACB_NETIF_LSO		NETIF_F_TSO
+#define MACB_NETIF_LSO		(NETIF_F_TSO | NETIF_F_TSO6)
 
 #define HS_SPEED_100M		0
 #define HS_SPEED_1000M		1
@@ -2261,9 +2261,12 @@ static void macb_free_consistent(struct macb *bp)
 	struct macb_dma_desc *rx_ring_base = NULL;
 	dma_addr_t tx_ring_base_addr;
 	dma_addr_t rx_ring_base_addr;
+	struct macb_tx_skb *tx_skb;
+	struct macb_dma_desc *tx_desc = NULL;
 	struct macb_queue *queue;
 	unsigned int q;
 	int size;
+	int i;
 
 	bp->macbgem_ops.mog_free_rx_buffers(bp);
 
@@ -2278,8 +2281,22 @@ static void macb_free_consistent(struct macb *bp)
 	}
 
 	for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue) {
-		kfree(queue->tx_skb);
-		queue->tx_skb = NULL;
+		/* Tx clean */
+		if (queue->tx_skb) {
+			for (i = 0; i < bp->tx_ring_size; i++) {
+				tx_skb = macb_tx_skb(queue, i);
+				/* free unsent skb buffers */
+				if (tx_skb)
+					macb_tx_unmap(bp, tx_skb);
+
+				tx_desc = macb_tx_desc(queue, i);
+				macb_set_addr(bp, tx_desc, 0);
+				tx_desc->ctrl &= ~MACB_BIT(TX_USED);
+			}
+			kfree(queue->tx_skb);
+			queue->tx_skb = NULL;
+		}
+
 		if (queue->tx_ring)
 			queue->tx_ring = NULL;
 		if (queue->rx_ring)
@@ -4108,7 +4125,6 @@ static int macb_init(struct platform_device *pdev)
 	return 0;
 }
 
-#if defined(CONFIG_OF)
 /* 1518 rounded up */
 #define AT91ETHER_MAX_RBUFF_SZ	0x600
 /* max number of receive buffers */
@@ -4540,6 +4556,7 @@ static const struct macb_config phytium_gem2p0_config = {
 	.sel_clk_hw = phytium_gem2p0_sel_clk,
 };
 
+#if defined(CONFIG_OF)
 static const struct of_device_id macb_dt_ids[] = {
 	{ .compatible = "cdns,at32ap7000-macb" },
 	{ .compatible = "cdns,at91sam9260-macb", .data = &at91sam9260_config },

@@ -70,6 +70,7 @@
  */
 #define DMA_ATTR_PRIVILEGED		(1UL << 9)
 
+#define DMA_MAPPING_ERROR     (~(dma_addr_t)0)
 /*
  * A dma_addr_t can hold any valid DMA or bus address for the platform.
  * It can be given to a device to use as a DMA source or target.  A CPU cannot
@@ -220,6 +221,15 @@ static inline void set_dma_ops(struct device *dev,
 static inline const struct dma_map_ops *get_dma_ops(struct device *dev)
 {
 	return NULL;
+}
+#endif
+
+#ifdef CONFIG_PSWIOTLB
+static inline unsigned int dma_get_min_align_mask(struct device *dev)
+{
+	if (dev->dma_para_pswiotlb)
+		return dev->dma_para_pswiotlb->min_align_mask;
+	return 0;
 }
 #endif
 
