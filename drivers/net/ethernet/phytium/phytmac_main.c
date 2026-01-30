@@ -712,7 +712,8 @@ static bool phytmac_alloc_mapped_page(struct phytmac *pdata,
 	bi->addr = dma;
 	bi->page = page;
 	bi->page_offset = PHYTMAC_SKB_PAD;
-	bi->pagecnt_bias = 1;
+	page_ref_add(page, USHRT_MAX - 1);
+	bi->pagecnt_bias = USHRT_MAX;
 
 	return true;
 }
@@ -747,8 +748,8 @@ static bool phytmac_can_reuse_rx_page(struct phytmac_rx_buffer *rx_buffer)
 	 * the pagecnt_bias and page count so that we fully restock the
 	 * number of references the driver holds.
 	 */
-	if (unlikely(!pagecnt_bias)) {
-		page_ref_add(page, USHRT_MAX);
+	if (unlikely(pagecnt_bias == 1)) {
+		page_ref_add(page, USHRT_MAX - 1);
 		rx_buffer->pagecnt_bias = USHRT_MAX;
 	}
 
@@ -1107,7 +1108,7 @@ static struct sk_buff *phytmac_rx_mbuffer(struct phytmac_queue *queue)
 	for (rx_tail = queue->rx_tail; ; rx_tail++) {
 		desc = phytmac_get_rx_desc(queue, rx_tail);
 		if (!hw_if->rx_complete(desc))
-			return NULL;
+			return ERR_PTR(-EAGAIN);
 
 		if (hw_if->rx_pkt_start(desc)) {
 			if (first_frag != -1)
@@ -1192,6 +1193,9 @@ static int phytmac_rx(struct phytmac_queue *queue, struct napi_struct *napi,
 			if (pdata->xdp_prog)
 				netdev_warn(pdata->ndev, "xdp does not support multiple buffers!!\n");
 			skb = phytmac_rx_mbuffer(queue);
+			if (PTR_ERR(skb) == -EAGAIN) {
+				break;
+			}
 		}
 
 		if (!skb) {
@@ -1845,6 +1849,36 @@ static int phytmac_phylink_connect(struct phytmac *pdata)
 	return 0;
 }
 
+static void phytmac_sgmii_speed_switch(struct phytmac *pdata, int speed)
+{
+	struct phytmac_hw_if *hw_if = pdata->hw_if;
+	int ori_speed = pdata->ori_speed;
+
+	pdata->ori_speed = speed;
+
+	if (pdata->phy_interface != PHY_INTERFACE_MODE_SGMII)
+		goto out;
+
+	if (pdata->version != VERSION_V0)
+		goto out;
+
+	if (ori_speed == speed)
+		goto out;
+
+	/* Reject switching between 1G/100M/10M, since these share the same
+	 * internal PHY speed mode.
+	 */
+	if ((ori_speed == SPEED_1000 || ori_speed == SPEED_100 || ori_speed == SPEED_10) &&
+	    (speed == SPEED_1000 || speed == SPEED_100 || speed == SPEED_10))
+		goto out;
+
+	if (hw_if->phy_speed_switch)
+		hw_if->phy_speed_switch(pdata, speed);
+
+out:
+	return;
+}
+
 int phytmac_pcs_config(struct phylink_pcs *pcs, unsigned int mode,
 		       phy_interface_t interface,
 		       const unsigned long *advertising,
@@ -1990,7 +2024,10 @@ static void phytmac_mac_link_up(struct phylink_config *config,
 
 	spin_lock_irqsave(&pdata->lock, flags);
 
-	hw_if->mac_linkup(pdata, interface, speed, duplex);
+	if (phy)
+		phytmac_sgmii_speed_switch(pdata, speed);
+
+	hw_if->mac_linkup(pdata, pdata->phy_interface, speed, duplex);
 
 	if (rx_pause != pdata->pause) {
 		hw_if->enable_pause(pdata, rx_pause);
@@ -2364,7 +2401,7 @@ static netdev_features_t phytmac_features_check(struct sk_buff *skb,
 	hdrlen = skb_transport_offset(skb);
 
 	if (!IS_ALIGNED(skb_headlen(skb) - hdrlen, PHYTMAC_TX_LEN_ALIGN))
-		return features & ~NETIF_F_TSO;
+		return features & ~(NETIF_F_TSO | NETIF_F_TSO6);
 
 	nr_frags = skb_shinfo(skb)->nr_frags;
 	/* No need to check last fragment */
@@ -2373,7 +2410,7 @@ static netdev_features_t phytmac_features_check(struct sk_buff *skb,
 		const skb_frag_t *frag = &skb_shinfo(skb)->frags[f];
 
 		if (!IS_ALIGNED(skb_frag_size(frag), PHYTMAC_TX_LEN_ALIGN))
-			return features & ~NETIF_F_TSO;
+			return features & ~(NETIF_F_TSO | NETIF_F_TSO6);
 	}
 	return features;
 }
@@ -2659,7 +2696,7 @@ void phytmac_default_config(struct phytmac *pdata)
 	ndev->hw_features = NETIF_F_SG;
 
 	if (pdata->capacities & PHYTMAC_CAPS_LSO)
-		ndev->hw_features |= NETIF_F_TSO;
+		ndev->hw_features |= NETIF_F_TSO | NETIF_F_TSO6;
 
 	if (pdata->use_ncsi) {
 		ndev->hw_features &= ~(NETIF_F_HW_CSUM | NETIF_F_RXCSUM);
@@ -2841,8 +2878,8 @@ int phytmac_drv_suspend(struct phytmac *pdata)
 		rtnl_unlock();
 		spin_lock_irqsave(&pdata->lock, flags);
 		hw_if->reset_hw(pdata);
-		hw_if->poweron(pdata, PHYTMAC_POWEROFF);
 		spin_unlock_irqrestore(&pdata->lock, flags);
+		hw_if->poweron(pdata, PHYTMAC_POWEROFF);
 	}
 
 	return 0;
