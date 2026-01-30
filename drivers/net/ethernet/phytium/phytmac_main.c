@@ -1108,7 +1108,7 @@ static struct sk_buff *phytmac_rx_mbuffer(struct phytmac_queue *queue)
 	for (rx_tail = queue->rx_tail; ; rx_tail++) {
 		desc = phytmac_get_rx_desc(queue, rx_tail);
 		if (!hw_if->rx_complete(desc))
-			return NULL;
+			return ERR_PTR(-EAGAIN);
 
 		if (hw_if->rx_pkt_start(desc)) {
 			if (first_frag != -1)
@@ -1193,6 +1193,9 @@ static int phytmac_rx(struct phytmac_queue *queue, struct napi_struct *napi,
 			if (pdata->xdp_prog)
 				netdev_warn(pdata->ndev, "xdp does not support multiple buffers!!\n");
 			skb = phytmac_rx_mbuffer(queue);
+			if (PTR_ERR(skb) == -EAGAIN) {
+				break;
+			}
 		}
 
 		if (!skb) {
@@ -1846,6 +1849,36 @@ static int phytmac_phylink_connect(struct phytmac *pdata)
 	return 0;
 }
 
+static void phytmac_sgmii_speed_switch(struct phytmac *pdata, int speed)
+{
+	struct phytmac_hw_if *hw_if = pdata->hw_if;
+	int ori_speed = pdata->ori_speed;
+
+	pdata->ori_speed = speed;
+
+	if (pdata->phy_interface != PHY_INTERFACE_MODE_SGMII)
+		goto out;
+
+	if (pdata->version != VERSION_V0)
+		goto out;
+
+	if (ori_speed == speed)
+		goto out;
+
+	/* Reject switching between 1G/100M/10M, since these share the same
+	 * internal PHY speed mode.
+	 */
+	if ((ori_speed == SPEED_1000 || ori_speed == SPEED_100 || ori_speed == SPEED_10) &&
+	    (speed == SPEED_1000 || speed == SPEED_100 || speed == SPEED_10))
+		goto out;
+
+	if (hw_if->phy_speed_switch)
+		hw_if->phy_speed_switch(pdata, speed);
+
+out:
+	return;
+}
+
 int phytmac_pcs_config(struct phylink_pcs *pcs, unsigned int mode,
 		       phy_interface_t interface,
 		       const unsigned long *advertising,
@@ -1991,7 +2024,10 @@ static void phytmac_mac_link_up(struct phylink_config *config,
 
 	spin_lock_irqsave(&pdata->lock, flags);
 
-	hw_if->mac_linkup(pdata, interface, speed, duplex);
+	if (phy)
+		phytmac_sgmii_speed_switch(pdata, speed);
+
+	hw_if->mac_linkup(pdata, pdata->phy_interface, speed, duplex);
 
 	if (rx_pause != pdata->pause) {
 		hw_if->enable_pause(pdata, rx_pause);
@@ -2842,8 +2878,8 @@ int phytmac_drv_suspend(struct phytmac *pdata)
 		rtnl_unlock();
 		spin_lock_irqsave(&pdata->lock, flags);
 		hw_if->reset_hw(pdata);
-		hw_if->poweron(pdata, PHYTMAC_POWEROFF);
 		spin_unlock_irqrestore(&pdata->lock, flags);
+		hw_if->poweron(pdata, PHYTMAC_POWEROFF);
 	}
 
 	return 0;

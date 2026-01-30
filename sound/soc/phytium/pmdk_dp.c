@@ -51,7 +51,8 @@ static int pmdk_dp0_init(struct snd_soc_pcm_runtime *runtime)
 	if (ret)
 		dev_warn(card->dev, "failed creating Jack kctl %d\n", ret);
 
-	snd_soc_component_set_jack(component, &priv->jack0, NULL);
+	ret = snd_soc_component_set_jack(component, &priv->jack0, NULL);
+
 	return ret;
 }
 
@@ -73,7 +74,8 @@ static int pmdk_dp1_init(struct snd_soc_pcm_runtime *runtime)
 				    SND_JACK_LINEOUT);
 	if (ret)
 		dev_warn(card->dev, "failed creating Jack kctl %d\n", ret);
-	snd_soc_component_set_jack(component, &priv->jack1, NULL);
+	ret = snd_soc_component_set_jack(component, &priv->jack1, NULL);
+
 	return ret;
 }
 
@@ -95,7 +97,8 @@ static int pmdk_dp2_init(struct snd_soc_pcm_runtime *runtime)
 				    SND_JACK_LINEOUT);
 	if (ret)
 		dev_warn(card->dev, "failed creating Jack kctl %d\n", ret);
-	snd_soc_component_set_jack(component, &priv->jack2, NULL);
+	ret = snd_soc_component_set_jack(component, &priv->jack2, NULL);
+
 	return ret;
 }
 
@@ -116,31 +119,31 @@ SND_SOC_DAILINK_DEFS(pmdk_dp2_dai,
 
 static struct snd_soc_dai_link pmdk_dai0 = {
 	.name = "Phytium dp0-audio",
+	.id = 0,
 	.stream_name = "Playback",
 	.dai_fmt = SMDK_DAI_FMT,
 	.init = pmdk_dp0_init,
 	SND_SOC_DAILINK_REG(pmdk_dp0_dai),
-	.nonatomic = true,
 	.playback_only = 1,
 };
 
 static struct snd_soc_dai_link pmdk_dai1 = {
 	.name = "Phytium dp1-audio",
+	.id = 1,
 	.stream_name = "Playback",
 	.dai_fmt = SMDK_DAI_FMT,
 	.init = pmdk_dp1_init,
 	SND_SOC_DAILINK_REG(pmdk_dp1_dai),
-	.nonatomic = true,
 	.playback_only = 1,
 };
 
 static struct snd_soc_dai_link pmdk_dai2 = {
 	.name = "Phytium dp2-audio",
+	.id = 2,
 	.stream_name = "Playback",
 	.dai_fmt = SMDK_DAI_FMT,
 	.init = pmdk_dp2_init,
 	SND_SOC_DAILINK_REG(pmdk_dp2_dai),
-	.nonatomic = true,
 	.playback_only = 1,
 };
 
@@ -162,19 +165,35 @@ static int pmdk_sound_probe(struct platform_device *pdev)
 	struct pmdk_dp_private *priv;
 	struct snd_soc_dai_link *pmdk_dai;
 	int num_dp = 2;
+	int dp_mask = 3;
+
 	card->dev = &pdev->dev;
 	device_property_read_u32(&pdev->dev, "num-dp", &num_dp);
+	device_property_read_u32(&pdev->dev, "dp-mask", &dp_mask);
 	pmdk_dai = devm_kzalloc(&pdev->dev, num_dp * sizeof(*pmdk_dai), GFP_KERNEL);
 	if (!pmdk_dai)
 		return -ENOMEM;
 
 	switch (num_dp) {
 	case 1:
-		pmdk_dai[0] = pmdk_dai0;
+		if (dp_mask == 2)
+			pmdk_dai[0] = pmdk_dai1;
+		else if (dp_mask == 4)
+			pmdk_dai[0] = pmdk_dai2;
+		else
+			pmdk_dai[0] = pmdk_dai0;
 		break;
 	case 2:
-		pmdk_dai[0] = pmdk_dai0;
-		pmdk_dai[1] = pmdk_dai1;
+		if (dp_mask == 5) {
+			pmdk_dai[0] = pmdk_dai0;
+			pmdk_dai[1] = pmdk_dai2;
+		} else if (dp_mask == 6) {
+			pmdk_dai[0] = pmdk_dai1;
+			pmdk_dai[1] = pmdk_dai2;
+		} else {
+			pmdk_dai[0] = pmdk_dai0;
+			pmdk_dai[1] = pmdk_dai1;
+		}
 		break;
 	case 3:
 		pmdk_dai[0] = pmdk_dai0;

@@ -25,10 +25,11 @@ static int phytmac_v2_msg_send(struct phytmac *pdata, u16 cmd_id,
 	u32 tx_head, tx_tail, ring_size;
 	struct phytmac_msg_info msg;
 	struct phytmac_msg_info msg_rx;
+	unsigned long flags;
 	u32 retry = 0;
 	int ret = 0;
 
-	spin_lock(&pdata->msg_ring.msg_lock);
+	spin_lock_irqsave(&pdata->msg_ring.msg_lock, flags);
 	tx_head = PHYTMAC_READ(pdata, PHYTMAC_TX_MSG_HEAD) & 0xff;
 	tx_tail = phytmac_v2_tx_ring_wrap(pdata, pdata->msg_ring.tx_msg_wr_tail);
 	pdata->msg_ring.tx_msg_rd_tail = tx_tail;
@@ -42,8 +43,8 @@ static int phytmac_v2_msg_send(struct phytmac *pdata, u16 cmd_id,
 			netdev_err(pdata->ndev,
 				   "Time out waiting for Tx msg ring free, tx_tail:0x%x, tx_head:0x%x",
 				   tx_tail, tx_head);
-			spin_unlock(&pdata->msg_ring.msg_lock);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto err_out;
 		}
 	}
 
@@ -58,8 +59,8 @@ static int phytmac_v2_msg_send(struct phytmac *pdata, u16 cmd_id,
 	} else if (len > PHYTMAC_MSG_PARA_LEN) {
 		netdev_err(pdata->ndev, "Tx msg para len %d is greater than the max len %d",
 			   len, PHYTMAC_MSG_PARA_LEN);
-		spin_unlock(&pdata->msg_ring.msg_lock);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_out;
 	}
 
 	if (netif_msg_hw(pdata)) {
@@ -67,7 +68,7 @@ static int phytmac_v2_msg_send(struct phytmac *pdata, u16 cmd_id,
 			    msg.cmd_type, msg.cmd_subid, msg.status0, len, tx_tail);
 	}
 
-	memcpy(pdata->msg_regs + PHYTMAC_MSG(tx_tail), &msg, sizeof(msg));
+	memcpy_toio(pdata->msg_regs + PHYTMAC_MSG(tx_tail), &msg, sizeof(msg));
 	tx_tail = phytmac_v2_tx_ring_wrap(pdata, ++tx_tail);
 	PHYTMAC_WRITE(pdata, PHYTMAC_TX_MSG_TAIL, tx_tail | PHYTMAC_BIT(TX_MSG_INT));
 	pdata->msg_ring.tx_msg_wr_tail = tx_tail;
@@ -80,22 +81,24 @@ static int phytmac_v2_msg_send(struct phytmac *pdata, u16 cmd_id,
 			retry++;
 			if (retry >= PHYTMAC_RETRY_TIMES) {
 				netdev_err(pdata->ndev, "Msg process time out!");
-				spin_unlock(&pdata->msg_ring.msg_lock);
-				return -EINVAL;
+				ret = -EINVAL;
+				goto err_out;
 			}
 		}
 
-		memcpy(&msg_rx, pdata->msg_regs + PHYTMAC_MSG(pdata->msg_ring.tx_msg_rd_tail),
-		       PHYTMAC_MSG_HDR_LEN);
+		memcpy_fromio(&msg_rx, pdata->msg_regs +
+			      PHYTMAC_MSG(pdata->msg_ring.tx_msg_rd_tail),
+			      PHYTMAC_MSG_HDR_LEN);
 		if (!(msg_rx.status0 & PHYTMAC_CMD_PRC_SUCCESS)) {
 			netdev_err(pdata->ndev, "Msg process error, cmdid:%d, subid:%d, status0:%d, tail:%d",
 				   msg.cmd_type, msg.cmd_subid, msg.status0, tx_tail);
-			spin_unlock(&pdata->msg_ring.msg_lock);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto err_out;
 		}
 	}
 
-	spin_unlock(&pdata->msg_ring.msg_lock);
+err_out:
+	spin_unlock_irqrestore(&pdata->msg_ring.msg_lock, flags);
 	return ret;
 }
 
@@ -140,8 +143,8 @@ static int phytmac_v2_get_mac_addr(struct phytmac *pdata, u8 *addr)
 	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, NULL, 0, 1);
 
 	index = phytmac_v2_tx_ring_wrap(pdata, pdata->msg_ring.tx_msg_rd_tail);
-	memcpy(&para, pdata->msg_regs + PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
-	       sizeof(struct phytmac_mac));
+	memcpy_fromio(&para, pdata->msg_regs + PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
+		      sizeof(struct phytmac_mac));
 
 	addr[0] = para.addrl & 0xff;
 	addr[1] = (para.addrl >> 8) & 0xff;
@@ -192,7 +195,6 @@ static int phytmac_v2_init_hw(struct phytmac *pdata)
 	struct phytmac_dma_info dma;
 	struct phytmac_eth_info eth;
 	u32 ptrconfig = 0;
-	u8 mdc;
 
 	if (pdata->capacities & PHYTMAC_CAPS_TAILPTR)
 		ptrconfig |= PHYTMAC_BIT(TXTAIL_EN);
@@ -254,10 +256,6 @@ static int phytmac_v2_init_hw(struct phytmac *pdata)
 	if (pdata->dma_data_width == PHYTMAC_DBW128)
 		dma.hw_dma_cap |= HW_DMA_CAP_DDW128;
 	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, (void *)&dma, sizeof(dma), 0);
-
-	cmd_subid = PHYTMAC_MSG_CMD_SET_MDC;
-	mdc = PHYTMAC_CLK_DIV96;
-	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, (void *)(&mdc), sizeof(mdc), 0);
 
 	memset(&eth, 0, sizeof(eth));
 	cmd_subid = PHYTMAC_MSG_CMD_SET_ETH_MATCH;
@@ -366,8 +364,8 @@ static int phytmac_v2_get_feature_all(struct phytmac *pdata)
 	cmd_subid = PHYTMAC_MSG_CMD_GET_CAPS;
 	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, NULL, 0, 1);
 	index = phytmac_v2_tx_ring_wrap(pdata, pdata->msg_ring.tx_msg_rd_tail);
-	memcpy(&para, pdata->msg_regs + PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
-	       sizeof(struct phytmac_feature));
+	memcpy_fromio(&para, pdata->msg_regs + PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
+		      sizeof(struct phytmac_feature));
 
 	pdata->queues_max_num = para.queue_num;
 	if (para.dma_addr_width)
@@ -407,15 +405,15 @@ static void phytmac_v2_get_regs(struct phytmac *pdata, u32 *reg_buff)
 	msg.cnt = 0;
 	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, (void *)(&msg), sizeof(msg), 1);
 	index = phytmac_v2_tx_ring_wrap(pdata, pdata->msg_ring.tx_msg_rd_tail);
-	memcpy(reg_buff, pdata->msg_regs + PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
-	       PHYTMAC_MSG_PARA_LEN);
+	memcpy_fromio(reg_buff, pdata->msg_regs + PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
+		      PHYTMAC_MSG_PARA_LEN);
 
 	msg.cnt = 1;
 	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, (void *)(&msg), sizeof(msg), 1);
 	index = phytmac_v2_tx_ring_wrap(pdata, pdata->msg_ring.tx_msg_rd_tail);
-	memcpy(reg_buff + PHYTMAC_MSG_PARA_LEN / sizeof(u32), pdata->msg_regs +
-		   PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
-		   PHYTMAC_ETHTOOLD_REGS_LEN - PHYTMAC_MSG_PARA_LEN);
+	memcpy_fromio(reg_buff + PHYTMAC_MSG_PARA_LEN / sizeof(u32), pdata->msg_regs +
+		      PHYTMAC_MSG(index) + PHYTMAC_MSG_HDR_LEN,
+		      PHYTMAC_ETHTOOLD_REGS_LEN - PHYTMAC_MSG_PARA_LEN);
 }
 
 static void phytmac_v2_get_hw_stats(struct phytmac *pdata)
@@ -691,8 +689,13 @@ static int phytmac_v2_enable_txcsum(struct phytmac *pdata, int enable)
 static int phytmac_v2_enable_mdio(struct phytmac *pdata, int enable)
 {
 	u16 cmd_id, cmd_subid;
+	u8 mdc;
 
 	cmd_id = PHYTMAC_MSG_CMD_SET;
+	cmd_subid = PHYTMAC_MSG_CMD_SET_MDC;
+	mdc = PHYTMAC_CLK_DIV96;
+	phytmac_v2_msg_send(pdata, cmd_id, cmd_subid, (void *)(&mdc), sizeof(mdc), 0);
+
 	if (enable)
 		cmd_subid = PHYTMAC_MSG_CMD_SET_ENABLE_MDIO;
 	else
@@ -914,6 +917,8 @@ static int phytmac_v2_interface_linkup(struct phytmac *pdata, phy_interface_t in
 	if (interface == PHY_INTERFACE_MODE_SGMII) {
 		if (speed == SPEED_2500)
 			pdata->autoneg = 0;
+		else
+			pdata->autoneg = 1;
 	}
 
 	memset(&para, 0, sizeof(para));

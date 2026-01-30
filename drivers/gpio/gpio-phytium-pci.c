@@ -64,12 +64,13 @@ static int phytium_gpio_pci_probe(struct pci_dev *pdev, const struct pci_device_
 	gpio->irq_chip.irq_set_type = phytium_gpio_irq_set_type;
 	gpio->irq_chip.irq_enable = phytium_gpio_irq_enable;
 	gpio->irq_chip.irq_disable = phytium_gpio_irq_disable;
+#ifdef CONFIG_SMP
 	gpio->irq_chip.irq_set_affinity = phytium_gpio_irq_set_affinity;
-
+#endif
 	raw_spin_lock_init(&gpio->lock);
 
 	writel(0, gpio->regs + GPIO_INTEN);
-	writel(0xffffffff, gpio->regs + GPIO_PORTA_EOI);
+	writel(GPIO_CLEAR_IRQ, gpio->regs + GPIO_PORTA_EOI);
 
 	gpio->gc.base = -1;
 	gpio->gc.get_direction = phytium_gpio_get_direction;
@@ -81,7 +82,6 @@ static int phytium_gpio_pci_probe(struct pci_dev *pdev, const struct pci_device_
 	gpio->gc.label = dev_name(dev);
 	gpio->gc.parent = dev;
 	gpio->gc.owner = THIS_MODULE;
-	gpio->is_resuming = 0;
 
 	girq = &gpio->gc.irq;
 	girq->handler = handle_bad_irq;
@@ -165,7 +165,7 @@ static int phytium_gpio_pci_resume(struct device *dev)
 	writel(gpio->ctx.int_polarity, gpio->regs + GPIO_INT_POLARITY);
 	writel(gpio->ctx.debounce, gpio->regs + GPIO_DEBOUNCE);
 
-	writel(0xffffffff, gpio->regs + GPIO_PORTA_EOI);
+	writel(GPIO_CLEAR_IRQ, gpio->regs + GPIO_PORTA_EOI);
 
 	writel(gpio->ctx.inten, gpio->regs + GPIO_INTEN);
 	gpio->is_resuming = 0;
@@ -194,3 +194,4 @@ module_pci_driver(phytium_gpio_pci_driver);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Cheng Quan <chengquan@phytium.com.cn>");
 MODULE_DESCRIPTION("Phytium GPIO PCI Driver");
+MODULE_VERSION(PHYTIUM_GPIO_DRIVER_VERSION);
