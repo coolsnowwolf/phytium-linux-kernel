@@ -79,6 +79,8 @@ static int phytium_gpio_probe(struct platform_device *pdev)
 	gpio->irq_chip.irq_mask = phytium_gpio_irq_mask;
 	gpio->irq_chip.irq_unmask = phytium_gpio_irq_unmask;
 	gpio->irq_chip.irq_set_type = phytium_gpio_irq_set_type;
+	gpio->irq_chip.irq_request_resources = phytium_gpio_irq_request_resources;
+	gpio->irq_chip.irq_release_resources = phytium_gpio_irq_release_resources;
 	gpio->irq_chip.irq_enable = phytium_gpio_irq_enable;
 	gpio->irq_chip.irq_disable = phytium_gpio_irq_disable;
 #ifdef CONFIG_SMP

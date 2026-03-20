@@ -259,6 +259,41 @@ int phytium_gpio_irq_set_type(struct irq_data *d, unsigned int flow_type)
 }
 EXPORT_SYMBOL_GPL(phytium_gpio_irq_set_type);
 
+
+int phytium_gpio_irq_request_resources(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	int hwirq = irqd_to_hwirq(d);
+	int dir;
+
+	dir = phytium_gpio_get_direction(gc, hwirq);
+	if (dir < 0){
+		dev_err(gc->parent, "line %d: get direction failed\n", hwirq);
+		return -EINVAL;
+	}
+
+	/* If GPIO is configured as output, switch it to input before
+	 * using it as an interrupt source
+	 */
+	if (dir == GPIO_LINE_DIRECTION_OUT) {
+		dev_warn(gc->parent,
+			 "line %d: GPIO set as output, switching to input for IRQ\n",
+			 hwirq);
+		phytium_gpio_direction_input(gc, hwirq);
+	}
+
+	return gpiochip_reqres_irq(gc, hwirq);
+}
+EXPORT_SYMBOL_GPL(phytium_gpio_irq_request_resources);
+
+void phytium_gpio_irq_release_resources(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+
+	gpiochip_relres_irq(gc, irqd_to_hwirq(d));
+}
+EXPORT_SYMBOL_GPL(phytium_gpio_irq_release_resources);
+
 void phytium_gpio_irq_enable(struct irq_data *d)
 {
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);

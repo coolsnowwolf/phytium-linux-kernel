@@ -84,6 +84,8 @@ void phytium_gpio_irq_ack(struct irq_data *d);
 void phytium_gpio_irq_mask(struct irq_data *d);
 void phytium_gpio_irq_unmask(struct irq_data *d);
 int phytium_gpio_irq_set_type(struct irq_data *d, unsigned int flow_type);
+int phytium_gpio_irq_request_resources(struct irq_data *d);
+void phytium_gpio_irq_release_resources(struct irq_data *d);
 void phytium_gpio_irq_enable(struct irq_data *d);
 void phytium_gpio_irq_disable(struct irq_data *d);
 void phytium_gpio_irq_handler(struct irq_desc *desc);
