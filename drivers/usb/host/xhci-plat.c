@@ -49,7 +49,12 @@ static void xhci_delay_work_func(struct work_struct *work)
 	pdev = to_platform_device(hcd->self.controller);
 
 	xhci_plat_remove(pdev);
-	xhci_generic_plat_probe(pdev);
+	if (xhci_generic_plat_probe(pdev) != 0) {
+		struct device *dev = &pdev->dev;
+		struct platform_driver *drv = to_platform_driver(dev->driver);
+
+		drv->shutdown = NULL;
+	}
 }
 #endif
 
@@ -139,7 +144,7 @@ static const struct xhci_plat_priv xhci_plat_marvell_armada = {
 };
 
 static const struct xhci_plat_priv xhci_plat_marvell_armada3700 = {
-	.init_quirk = xhci_mvebu_a3700_init_quirk,
+	.quirks = XHCI_RESET_ON_RESUME,
 };
 
 static const struct xhci_plat_priv xhci_plat_brcm = {
@@ -185,7 +190,7 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 	int			ret;
 	int			irq;
 	struct xhci_plat_priv	*priv = NULL;
-	bool			of_match;
+	const struct of_device_id *of_match;
 
 	if (usb_disabled())
 		return -ENODEV;
@@ -204,6 +209,7 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 		return ret;
 
 	pm_runtime_set_active(&pdev->dev);
+	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
 	pm_runtime_get_noresume(&pdev->dev);
 

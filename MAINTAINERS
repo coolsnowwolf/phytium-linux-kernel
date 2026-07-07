@@ -5198,6 +5198,7 @@ M:	Ira Weiny <ira.weiny@intel.com>
 M:	Dan Williams <dan.j.williams@intel.com>
 L:	linux-cxl@vger.kernel.org
 S:	Maintained
+F:	Documentation/driver-api/cxl
 F:	drivers/cxl/
 F:	include/uapi/linux/cxl_mem.h
 
@@ -14727,6 +14728,7 @@ NETDEVSIM
 M:	Jakub Kicinski <kuba@kernel.org>
 S:	Maintained
 F:	drivers/net/netdevsim/*
+F:	tools/testing/selftests/drivers/net/netdevsim/*
 
 NETEM NETWORK EMULATOR
 M:	Stephen Hemminger <stephen@networkplumber.org>
@@ -17445,6 +17447,7 @@ F:	Documentation/devicetree/bindings/hwmon/phytium,tacho.yaml
 F:	Documentation/devicetree/bindings/i2c/phytium,i2c-2.0.yaml
 F:	Documentation/devicetree/bindings/i2c/phytium,i2c.yaml
 F:	Documentation/devicetree/bindings/i3c/phytium,i3c-master.yaml
+F:	Documentation/devicetree/bindings/media/phytium,jpeg-vram.yaml
 F:	Documentation/devicetree/bindings/media/phytium,jpeg.yaml
 F:	Documentation/devicetree/bindings/iio/adc/phytium,adc.yaml
 F:	Documentation/devicetree/bindings/input/phytium,keypad.yaml
@@ -17462,6 +17465,7 @@ F:	Documentation/devicetree/bindings/mtd/phytium,nfc.yaml
 F:	Documentation/devicetree/bindings/net/can/phytium,can.yaml
 F:	Documentation/devicetree/bindings/net/phytmac.yaml
 F:	Documentation/devicetree/bindings/pci/phytium,pd2008-pcie-ep.yaml
+F:	Documentation/devicetree/bindings/pci/phytium,pe2201-pcie-ep.yaml
 F:	Documentation/devicetree/bindings/pwm/phytium,pwm.yaml
 F:	Documentation/devicetree/bindings/reset/phytium,reset.yaml
 F:	Documentation/devicetree/bindings/rng/phytium,rng.yaml
@@ -17488,6 +17492,7 @@ F:	drivers/bus/phytium_pio.c
 F:	drivers/char/hw_random/phytium-rng.c
 F:	drivers/char/ipmi/bt_bmc_phytium.c
 F:	drivers/char/ipmi/kcs_bmc_phytium.c
+F:	drivers/char/tcm_usb_phytium.c
 F:	drivers/cpufreq/phytium_pstate.c
 F:	drivers/devfreq/phytium_dmu.c
 F:	drivers/devfreq/phytium_noc.c
@@ -17522,11 +17527,15 @@ F:	drivers/mtd/parsers/acpipart_core.c
 F:	drivers/net/can/phytium/*
 F:	drivers/net/ethernet/Kconfig
 F:	drivers/net/ethernet/Makefile
+F:	drivers/net/ethernet/phytium-pci-vnet/pci-ep-net/*
+F:	drivers/net/ethernet/phytium-pci-vnet/pci-rc-net/*
 F:	drivers/net/ethernet/phytium/*
 F:	drivers/net/ethernet/stmicro/stmmac/dwmac-phytium.c
 F:	drivers/pci/controller/pcie-phytium*
 F:	drivers/perf/phytium/*
-F:	drivers/perf/phytium/phytium_dmu_pmu_pd2408.c
+F:	drivers/perf/phytium/phytium_ddr_pmu.c
+F:	drivers/perf/phytium/phytium_msi_pmu.c
+F:	drivers/perf/phytium/phytium_pcie_link_pmu.c
 F:	drivers/perf/phytium/phytium_pcie_pmu.c
 F:	drivers/pwm/pwm-phytium.c
 F:	drivers/reset/reset-phytium.c
@@ -17538,11 +17547,17 @@ F:	drivers/spi/spi-phytium-qspi.c
 F:	drivers/spi/spi-phytium-v2.c
 F:	drivers/tty/serial/phytium-uart-v2.c
 F:	drivers/tty/serial/phytium-uart.c
+F:	drivers/usb/gadget/*
 F:	drivers/usb/phytium/*
 F:	drivers/usb/phytium/phytium_usb_v2*
 F:	drivers/usb/typec/role-switch-phytium.c
 F:	drivers/w1/masters/phytium_w1.c
 F:	drivers/staging/phytium-npu/*
+F:	include/asm-generic/mmzone.h
+F:	include/linux/array_size.h
+F:	include/linux/numa_memblks.h
+F:	include/linux/phyt.h
+F:	include/phyt/*
 F:	sound/pci/hda/hda_phytium.*
 F:	sound/soc/codecs/phytium-codec-v2.*
 F:	sound/soc/phytium/*
@@ -17557,6 +17572,10 @@ F:	kernel/dma/phytium/pswiotlb-dma.h
 F:	kernel/dma/phytium/pswiotlb-iommu.c
 F:	kernel/dma/phytium/pswiotlb-mapping.c
 F:	kernel/dma/phytium/pswiotlb.c
+F:	kernel/numa.c
+F:	mm/numa.c
+F:	mm/numa_emulation.c
+F:	mm/numa_memblks.c
 
 QAT DRIVER
 M:	Giovanni Cabiddu <giovanni.cabiddu@intel.com>
@@ -19232,6 +19251,21 @@ F:	include/linux/wait.h
 F:	include/uapi/linux/sched.h
 F:	kernel/sched/
 
+SCHEDULER - SCHED_EXT
+R:	Tejun Heo <tj@kernel.org>
+R:	David Vernet <void@manifault.com>
+R:	Andrea Righi <arighi@nvidia.com>
+R:	Changwoo Min <changwoo@igalia.com>
+L:	linux-kernel@vger.kernel.org
+S:	Maintained
+W:	https://github.com/sched-ext/scx
+T:	git://git.kernel.org/pub/scm/linux/kernel/git/tj/sched_ext.git
+F:	include/linux/sched/ext.h
+F:	kernel/sched/ext.h
+F:	kernel/sched/ext.c
+F:	tools/sched_ext/
+F:	tools/testing/selftests/sched_ext
+
 SCSI LIBSAS SUBSYSTEM
 R:	John Garry <john.g.garry@oracle.com>
 R:	Jason Yan <yanaijie@huawei.com>
@@ -20522,12 +20556,6 @@ M:	Jon Nettleton <jon.nettleton@gmail.com>
 S:	Maintained
 W:	http://wiki.laptop.org/go/DCON
 F:	drivers/staging/olpc_dcon/
-
-STAGING - REALTEK RTL8712U DRIVERS
-M:	Larry Finger <Larry.Finger@lwfinger.net>
-M:	Florian Schilhabel <florian.c.schilhabel@googlemail.com>.
-S:	Odd Fixes
-F:	drivers/staging/rtl8712/
 
 STAGING - SEPS525 LCD CONTROLLER DRIVERS
 M:	Michael Hennerich <michael.hennerich@analog.com>

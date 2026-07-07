@@ -18,6 +18,7 @@
 
 #include <linux/bitmap.h>
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/export.h>
@@ -239,6 +240,7 @@ struct scpi_chan {
 	struct scpi_xfer *xfers;
 	spinlock_t rx_lock; /* locking for the rx pending list */
 	struct mutex xfers_lock;
+	struct mutex send_lock; /* serialize send + wait window */
 	u8 token;
 };
 
@@ -505,7 +507,19 @@ static int scpi_send_message(u8 idx, void *tx_buf, unsigned int tx_len,
 	msg->rx_len = rx_len;
 	reinit_completion(&msg->done);
 
+	/*
+	 * Serialize the entire send + wait window. mbox_send_message is
+	 * non-blocking in the mailbox layer, and the mailbox controller
+	 * has its own queue. Without this lock, multiple senders can
+	 * stack multiple xfers in the mailbox and the per-xfer
+	 * wait_for_completion_timeout() clocks would tick in parallel,
+	 * causing spurious -ETIMEDOUT even when the underlying
+	 * transaction completes within MAX_RX_TIMEOUT. Inspired by
+	 * upstream commit 0892dab575ba7 (arm_scmi mailbox).
+	 */
+	mutex_lock(&scpi_chan->send_lock);
 	ret = mbox_send_message(scpi_chan->chan, msg);
+
 	if (ret < 0 || !rx_buf)
 		goto out;
 
@@ -519,6 +533,7 @@ out:
 		scpi_process_cmd(scpi_chan, msg->cmd);
 
 	put_scpi_xfer(msg, scpi_chan);
+	mutex_unlock(&scpi_chan->send_lock);
 	/* SCPI error codes > 0, translate them to Linux scale*/
 	return ret > 0 ? scpi_to_linux_errno(ret) : ret;
 }
@@ -626,6 +641,9 @@ static struct scpi_dvfs_info *scpi_dvfs_get_info(u8 domain)
 				&buf, sizeof(buf));
 	if (ret)
 		return ERR_PTR(ret);
+
+	if (!buf.opp_count)
+		return ERR_PTR(-ENOENT);
 
 	info = kmalloc(sizeof(*info), GFP_KERNEL);
 	if (!info)
@@ -942,13 +960,13 @@ static int scpi_probe(struct platform_device *pdev)
 		int idx = scpi_drvinfo->num_chans;
 		struct scpi_chan *pchan = scpi_drvinfo->channels + idx;
 		struct mbox_client *cl = &pchan->cl;
-		struct device_node *shmem = of_parse_phandle(np, "shmem", idx);
+		struct device_node *shmem __free(device_node) =
+			of_parse_phandle(np, "shmem", idx);
 
 		if (!of_match_node(shmem_of_match, shmem))
 			return -ENXIO;
 
 		ret = of_address_to_resource(shmem, 0, &res);
-		of_node_put(shmem);
 		if (ret) {
 			dev_err(dev, "failed to get SCPI payload mem resource\n");
 			return ret;
@@ -973,6 +991,7 @@ static int scpi_probe(struct platform_device *pdev)
 		INIT_LIST_HEAD(&pchan->xfers_list);
 		spin_lock_init(&pchan->rx_lock);
 		mutex_init(&pchan->xfers_lock);
+		mutex_init(&pchan->send_lock);
 
 		ret = scpi_alloc_xfer_list(dev, pchan);
 		if (!ret) {

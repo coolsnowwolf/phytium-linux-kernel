@@ -15,6 +15,9 @@
 #include <linux/pci-ep-cfs.h>
 
 static struct class *pci_epc_class;
+#ifdef CONFIG_ARCH_PHYTIUM
+static DEFINE_SPINLOCK(epc_dma_lock);
+#endif
 
 static void devm_pci_epc_release(struct device *dev, void *res)
 {
@@ -205,6 +208,54 @@ int pci_epc_start(struct pci_epc *epc)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(pci_epc_start);
+
+/**
+ * pci_epc_start_dma() - start dma with phytium-d2000 ep
+ * @cpu_addr: ep local mem addr
+ * @pci_addr: pci doamin addr,which means rc mem addr
+ * @size: transfer total data size bytes
+ * @mode: which direct the dma work,EP_TO_RC/RC_TO_EP
+ */
+#ifdef CONFIG_ARCH_PHYTIUM
+int pci_epc_start_dma(struct pci_epc *epc, u8 func_no, u64 cpu_addr, u64 pci_addr,
+		size_t size, u8 mode)
+{
+	int ret;
+	unsigned long flags;
+
+	if (IS_ERR(epc))
+		return -EINVAL;
+
+	if (!epc->ops->start_dma)
+		return 0;
+
+	spin_lock_irqsave(&epc_dma_lock, flags);
+	ret = epc->ops->start_dma(epc, func_no, cpu_addr, pci_addr, size, mode);
+	spin_unlock_irqrestore(&epc_dma_lock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pci_epc_start_dma);
+
+int pci_epc_dma_status(struct pci_epc *epc, u8 func_no, u8 mode)
+{
+	int ret;
+	unsigned long flags;
+
+	if (IS_ERR(epc))
+		return -EINVAL;
+
+	if (!epc->ops->dma_status)
+		return 0;
+
+	spin_lock_irqsave(&epc_dma_lock, flags);
+	ret = epc->ops->dma_status(epc, func_no, mode);
+	spin_unlock_irqrestore(&epc_dma_lock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pci_epc_dma_status);
+#endif
 
 /**
  * pci_epc_raise_irq() - interrupt the host system
@@ -663,18 +714,18 @@ void pci_epc_remove_epf(struct pci_epc *epc, struct pci_epf *epf,
 	if (!epc || IS_ERR(epc) || !epf)
 		return;
 
+	mutex_lock(&epc->list_lock);
 	if (type == PRIMARY_INTERFACE) {
 		func_no = epf->func_no;
 		list = &epf->list;
+		epf->epc = NULL;
 	} else {
 		func_no = epf->sec_epc_func_no;
 		list = &epf->sec_epc_list;
+		epf->sec_epc = NULL;
 	}
-
-	mutex_lock(&epc->list_lock);
 	clear_bit(func_no, &epc->function_num_map);
 	list_del(list);
-	epf->epc = NULL;
 	mutex_unlock(&epc->list_lock);
 }
 EXPORT_SYMBOL_GPL(pci_epc_remove_epf);
@@ -808,7 +859,7 @@ void devm_pci_epc_destroy(struct device *dev, struct pci_epc *epc)
 {
 	int r;
 
-	r = devres_destroy(dev, devm_pci_epc_release, devm_pci_epc_match,
+	r = devres_release(dev, devm_pci_epc_release, devm_pci_epc_match,
 			   epc);
 	dev_WARN_ONCE(dev, r, "couldn't find PCI EPC resource\n");
 }

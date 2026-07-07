@@ -561,7 +561,7 @@ static void __init psci_init_system_suspend(void)
 
 	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
 
-	if (ret != PSCI_RET_NOT_SUPPORTED)
+	if (ret != PSCI_RET_NOT_SUPPORTED) {
 #ifdef CONFIG_ARCH_PHYTIUM
 		if (is_pd2408())
 			suspend_set_ops(&phytium_psci_suspend_ops);
@@ -570,6 +570,7 @@ static void __init psci_init_system_suspend(void)
 #else
 		suspend_set_ops(&psci_suspend_ops);
 #endif
+	}
 }
 
 static void __init psci_init_cpu_suspend(void)
@@ -793,8 +794,10 @@ int __init psci_dt_init(void)
 
 	np = of_find_matching_node_and_match(NULL, psci_of_match, &matched_np);
 
-	if (!np || !of_device_is_available(np))
+	if (!np || !of_device_is_available(np)) {
+		of_node_put(np);
 		return -ENODEV;
+	}
 
 	init_fn = (psci_initcall_t)matched_np->data;
 	ret = init_fn(np);

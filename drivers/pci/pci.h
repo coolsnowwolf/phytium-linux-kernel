@@ -13,11 +13,39 @@
 
 #define PCIE_LINK_RETRAIN_TIMEOUT_MS	1000
 
+/* Power stable to PERST# inactive from PCIe card Electromechanical Spec */
+#define PCIE_T_PVPERL_MS		100
+
 /*
  * PCIe r6.0, sec 5.3.3.2.1 <PME Synchronization>
  * Recommends 1ms to 10ms timeout to check L2 ready.
  */
 #define PCIE_PME_TO_L2_TIMEOUT_US	10000
+
+/* Message Routing (r[2:0]); PCIe r6.0, sec 2.2.8 */
+#define PCIE_MSG_TYPE_R_RC	0
+#define PCIE_MSG_TYPE_R_ADDR	1
+#define PCIE_MSG_TYPE_R_ID	2
+#define PCIE_MSG_TYPE_R_BC	3
+#define PCIE_MSG_TYPE_R_LOCAL	4
+#define PCIE_MSG_TYPE_R_GATHER	5
+
+/* INTx Mechanism Messages; PCIe r6.0, sec 2.2.8.1 */
+#define PCIE_MSG_CODE_ASSERT_INTA	0x20
+#define PCIE_MSG_CODE_ASSERT_INTB	0x21
+#define PCIE_MSG_CODE_ASSERT_INTC	0x22
+#define PCIE_MSG_CODE_ASSERT_INTD	0x23
+#define PCIE_MSG_CODE_DEASSERT_INTA	0x24
+#define PCIE_MSG_CODE_DEASSERT_INTB	0x25
+#define PCIE_MSG_CODE_DEASSERT_INTC	0x26
+#define PCIE_MSG_CODE_DEASSERT_INTD	0x27
+
+#define PCI_BUS_BRIDGE_IO_WINDOW	0
+#define PCI_BUS_BRIDGE_MEM_WINDOW	1
+#define PCI_BUS_BRIDGE_PREF_MEM_WINDOW	2
+
+#define PCI_EXP_AER_FLAGS	(PCI_EXP_DEVCTL_CERE | PCI_EXP_DEVCTL_NFERE | \
+				 PCI_EXP_DEVCTL_FERE | PCI_EXP_DEVCTL_URRE)
 
 extern const unsigned char pcie_link_speed[];
 extern bool pci_early_dump;
@@ -46,6 +74,7 @@ bool pci_reset_supported(struct pci_dev *dev);
 void pci_init_reset_methods(struct pci_dev *dev);
 int pci_bridge_secondary_bus_reset(struct pci_dev *dev);
 int pci_bus_error_reset(struct pci_dev *dev);
+int __pci_reset_bus(struct pci_bus *bus);
 
 struct pci_cap_saved_data {
 	u16		cap_nr;
@@ -251,6 +280,8 @@ void __pci_bus_assign_resources(const struct pci_bus *bus,
 				struct list_head *realloc_head,
 				struct list_head *fail_head);
 bool pci_bus_clip_resource(struct pci_dev *dev, int idx);
+
+const char *pci_resource_name(struct pci_dev *dev, unsigned int i);
 
 void pci_reassigndev_resource_alignment(struct pci_dev *dev);
 void pci_disable_bridge_window(struct pci_dev *dev);
@@ -526,6 +557,7 @@ static inline resource_size_t pci_resource_alignment(struct pci_dev *dev,
 }
 
 void pci_acs_init(struct pci_dev *dev);
+void pci_enable_acs(struct pci_dev *dev);
 #ifdef CONFIG_PCI_QUIRKS
 int pci_dev_specific_acs_enabled(struct pci_dev *dev, u16 acs_flags);
 int pci_dev_specific_enable_acs(struct pci_dev *dev);
@@ -837,11 +869,14 @@ static inline pci_power_t mid_pci_get_power_state(struct pci_dev *pdev)
 
 #define PHYTIUM_PCIE_HOTRESET 0
 #define PHYTIUM_PCIE_HOTPLUG 1
-#define PHYTIUM_PCI_VENDOR_ID	0x1DB7
+#define PHYTIUM_PCIE_GET_LNKSTA 2
 #define PHYTIUM_PCI_CTRL_ID	0x0100
-#define PHYTIUM_PCIE_CLEAR_CTRL_PROT_SMC_FUNC_ID	0xC2000020
+#define PHYTIUM_PCIE_CTRL_SMC_FUNC_ID	0xC2000020
 
-static inline void phytium_clear_ctrl_prot(struct pci_dev *pdev, int op)
+#define PHYTIUM_PCIE_LINKUP		3
+#define PHYTIUM_PCIE_LINKDOWN		0
+
+static inline int phytium_pcie_ctrl_smc_op(struct pci_dev *pdev, int op)
 {
 	int socket;
 	u8 bus = pdev->bus->number;
@@ -850,27 +885,56 @@ static inline void phytium_clear_ctrl_prot(struct pci_dev *pdev, int op)
 	u16 vendor_id = pdev->vendor;
 	u16 device_id = pdev->device;
 	struct arm_smccc_res res;
+	const char *op_str;
+	u16 link_status = 0;
 	u32 arg;
 
-	if (vendor_id != PHYTIUM_PCI_VENDOR_ID ||
+	switch (op) {
+	case PHYTIUM_PCIE_HOTRESET:
+		op_str = "hotreset";
+		break;
+	case PHYTIUM_PCIE_HOTPLUG:
+		op_str = "hotplug";
+		break;
+	case PHYTIUM_PCIE_GET_LNKSTA:
+		op_str = "get-link-status";
+		break;
+	default:
+		op_str = "unknown";
+		break;
+	}
+
+	if (vendor_id != PCI_VENDOR_ID_PHYTIUM ||
 		device_id != PHYTIUM_PCI_CTRL_ID ||
 		pci_pcie_type(pdev) != PCI_EXP_TYPE_ROOT_PORT)
-		return;
+		return -ENOENT;
 
 	socket = dev_to_node(&pdev->dev);
 	if (socket < 0) {
-		pci_err(pdev, "Cannot find socket, stop clean pcie protection\n");
-		return;
+		pci_err(pdev, "no socket found, stop calling SMC 0x%x (%s)\n",
+			PHYTIUM_PCIE_CTRL_SMC_FUNC_ID, op_str);
+		return -ENOENT;
 	}
 
 	arg = (socket << 16) | (bus << 8) | (device << 3) | function;
-	arm_smccc_smc(PHYTIUM_PCIE_CLEAR_CTRL_PROT_SMC_FUNC_ID, arg, op, 0, 0, 0, 0, 0, &res);
-	if (res.a0 != 0)
-		pci_err(pdev, "Error: Firmware call PCIE protection clear Failed: %d, sbdf: 0x%x\n",
-				(int)res.a0, arg);
-	else
-		pci_info(pdev, "%s : Clear pcie protection successfully\n",
-				op ? "HotPlug" : "HotReset");
+	arm_smccc_smc(PHYTIUM_PCIE_CTRL_SMC_FUNC_ID, arg, op, 0, 0, 0, 0, 0, &res);
+	if (res.a0 != 0) {
+		pci_err(pdev, "Error: %s call SMC 0x%x failed (%d), sbdf: 0x%x\n",
+			op_str, PHYTIUM_PCIE_CTRL_SMC_FUNC_ID,
+			(int)res.a0, arg);
+		return -ENOENT;
+	}
+	pci_info(pdev, "%s: call SMC completed successfully\n", op_str);
+
+	/* Update link_status bit if op == get-link-status */
+	if (op == PHYTIUM_PCIE_GET_LNKSTA) {
+		if (res.a1 == PHYTIUM_PCIE_LINKUP)
+			link_status |= PCI_EXP_LNKSTA_DLLLA;
+		else if (res.a1 == PHYTIUM_PCIE_LINKDOWN)
+			link_status &= ~PCI_EXP_LNKSTA_DLLLA;
+	}
+
+	return link_status;
 }
 #endif
 
