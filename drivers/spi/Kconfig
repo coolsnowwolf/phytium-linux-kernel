@@ -776,10 +776,11 @@ config SPI_PCI1XXXX
 
 config SPI_PHYTIUM
 	tristate
-	depends on ARCH_PHYTIUM || COMPILE_TEST
+	depends on ARCH_PHYTIUM
 
 config SPI_PHYTIUM_PLAT
 	tristate "Phytium SPI controller platform support"
+	depends on ARCH_PHYTIUM
 	select SPI_PHYTIUM
 	help
 	  This selects a platform driver for Phytium SPI controller.
@@ -789,7 +790,7 @@ config SPI_PHYTIUM_PLAT
 
 config SPI_PHYTIUM_PCI
 	tristate "Phytium SPI controller PCI support"
-	depends on PCI
+	depends on PCI && ARCH_PHYTIUM
 	select SPI_PHYTIUM
 	help
 	  This selects a PCI driver for Phytium SPI controller.
@@ -814,13 +815,14 @@ config SPI_PHYTIUM_QSPI
 
 config SPI_PHYTIUM_V2
 	tristate "spi phytium v2"
-	depends on ARCH_PHYTIUM || COMPILE_TEST
+	depends on ARCH_PHYTIUM
 	help
 	  This config is similar to the "SPI_PHYTIUM" config.
 
 config SPI_PHYTIUM_PLAT_V2
 	tristate "Phytium SPI-v2 controller platform support"
 	select SPI_PHYTIUM_V2
+	depends on ARCH_PHYTIUM
 	help
 	  This config is similar to the "SPI_PHYTIUM_PLAT" config.
 
@@ -1109,10 +1111,10 @@ config SPI_TEGRA210_QUAD
 
 config SPI_TEGRA114
 	tristate "NVIDIA Tegra114 SPI Controller"
-	depends on (ARCH_TEGRA && TEGRA20_APB_DMA) || COMPILE_TEST
+	depends on ARCH_TEGRA || COMPILE_TEST
 	depends on RESET_CONTROLLER
 	help
-	  SPI driver for NVIDIA Tegra114 SPI Controller interface. This controller
+	  SPI controller driver for NVIDIA Tegra114 and later SoCs. This controller
 	  is different than the older SoCs SPI controller and also register interface
 	  get changed with this controller.
 

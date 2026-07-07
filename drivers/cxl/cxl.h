@@ -534,6 +534,7 @@ struct cxl_nvdimm {
 	struct device dev;
 	struct cxl_memdev *cxlmd;
 	u8 dev_id[CXL_DEV_ID_LEN]; /* for nvdimm, string of 'serial' */
+	u64 dirty_shutdowns;
 };
 
 struct cxl_pmem_region_mapping {
@@ -581,6 +582,7 @@ struct cxl_dax_region {
  * @depth: How deep this port is relative to the root. depth 0 is the root.
  * @cdat: Cached CDAT data
  * @cdat_available: Should a CDAT attribute be available in sysfs
+ * @gpf_dvsec: Cached GPF port DVSEC
  */
 struct cxl_port {
 	struct device dev;
@@ -604,6 +606,7 @@ struct cxl_port {
 		size_t length;
 	} cdat;
 	bool cdat_available;
+	int gpf_dvsec;
 };
 
 static inline struct cxl_dport *
@@ -830,5 +833,7 @@ static inline struct cxl_dax_region *to_cxl_dax_region(struct device *dev)
 #ifndef __mock
 #define __mock static
 #endif
+
+u16 cxl_gpf_get_dvsec(struct device *dev, bool is_port);
 
 #endif /* __CXL_H__ */
